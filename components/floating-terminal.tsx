@@ -1,10 +1,9 @@
 // The floating terminal window.
 //
-// All React: one component owns open state (via the external controller),
-// geometry (via the frame helpers), the tab list (via the tabs reducer), and
-// renders the tab bar, one TerminalView per open tab, and a teaching empty
-// state. The only imperative islands are xterm itself (inside TerminalView)
-// and the pointer-capture drag/resize handlers, both behind refs.
+// All React: one component owns open state (via the external controller) and
+// the tab list (via the tabs reducer), delegating window geometry, host theme
+// tracking, and scrollback search to dedicated hooks, and rendering the tab
+// bar, one TerminalView per open tab, and a teaching empty state.
 //
 // Nothing renders until the window is first opened; from then on it stays
 // mounted even while hidden, which is what keeps every tab's scrollback alive.
@@ -25,10 +24,9 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
 import { toast } from "sonner";
-import { Icon } from "@/components/ui/icon";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { useIsCompactViewport } from "@/components/ui/hooks/use-compact-viewport";
-import { ShellPicker } from "@/components/shell-picker";
+import { EmptyState } from "@/components/empty-state";
 import { FindBar } from "@/components/find-bar";
 import { KeyToolbar } from "@/components/key-toolbar";
 import { TabBar } from "@/components/tab-bar";
@@ -39,7 +37,10 @@ import {
   ShortcutsPanel,
   TerminalMenu,
 } from "@/components/terminal-overlays";
-import { MOD, WindowMenu } from "@/components/window-menu";
+import { WindowMenu } from "@/components/window-menu";
+import { useHostTheme } from "@/hooks/use-host-theme";
+import { useTerminalFind } from "@/hooks/use-terminal-find";
+import { useWindowFrame } from "@/hooks/use-window-frame";
 import { quoteForAgent } from "@/lib/commands";
 import {
   composerBridge,
@@ -48,20 +49,11 @@ import {
   type HostContext,
   type WindowCommand,
 } from "@/lib/controller";
-import {
-  clampFrame,
-  installDrag,
-  installResize,
-  loadFrame,
-  RESIZE_EDGES,
-  saveFrame,
-  snapFrame,
-  type Frame,
-  type SnapTarget,
-} from "@/lib/frame";
+import { RESIZE_EDGES } from "@/lib/frame";
 import { copyText } from "@/lib/host";
+import { resolvedPluginId } from "@/lib/portal-scope";
 import { clampFontSize, loadFontOverride, saveFontOverride } from "@/lib/prefs";
-import type { FindOptions, TerminalPump } from "@/lib/pump";
+import type { TerminalPump } from "@/lib/pump";
 import {
   arrowSequence,
   isTabCycleKey,
@@ -71,18 +63,13 @@ import {
 } from "@/lib/keys";
 import { createRpcClient } from "@/lib/rpc";
 import type { ScopeOption } from "@/lib/scopes";
-import { resolveTerminalTheme } from "@/lib/theme";
-import { trackVisualViewport } from "@/lib/viewport";
 import { emptyTabs, tabsReducer, type TabStatus } from "@/lib/tabs";
 import type { rpcContract } from "../server";
 
-const PLUGIN_ID = "floating-terminal";
+const PLUGIN_ID = resolvedPluginId();
 
 /** Long enough that a per-prompt title setter costs one rename, not dozens. */
 const TITLE_RENAME_DEBOUNCE_MS = 500;
-
-/** Maximized keeps a sliver of app visible, so it still reads as a window. */
-const MAX_GUTTER = 16;
 
 /** Geometry for openTab before any pump exists; the first fit corrects it. */
 const DEFAULT_COLS = 80;
@@ -97,82 +84,6 @@ const AGENT_TAIL_LINES = 120;
  * paste mode that keeps a multi-line command from running line by line.
  */
 const FIRST_PROMPT_SETTLE_MS = 250;
-
-/**
- * The window with nothing in it. Its job is to get you into a shell in one
- * click and to answer the one question that changes how you use it — whether
- * closing the window kills your work. Everything else stays quiet.
- */
-function EmptyState({
-  scopes,
-  recentScopeKeys,
-  here,
-  showHosts,
-  starting,
-  onPick,
-}: {
-  scopes: ScopeOption[];
-  recentScopeKeys: string[];
-  here: ScopeOption | null;
-  showHosts: boolean;
-  starting: string | null;
-  onPick: (scopeKey: string) => void;
-}) {
-  if (starting !== null) {
-    return (
-      <div className="flex size-full flex-col items-center justify-center gap-3 p-4 text-center">
-        <span className="bb-ft-spinner" aria-hidden="true" />
-        <p className="text-xs text-muted-foreground" aria-live="polite">
-          Starting a shell in <span className="text-foreground">{starting}</span>…
-        </p>
-      </div>
-    );
-  }
-
-  return (
-    // A column, not a row: `items-center` on a row container sizes the child
-    // from its content, so a long directory list grew past the window and got
-    // centre-clipped — the heading scrolled off the top edge and the list could
-    // not scroll. As a column with `min-h-0` the child shrinks to the available
-    // height instead, and the list inside it scrolls.
-    <div className="flex size-full min-h-0 flex-col items-center justify-center overflow-hidden p-4">
-      {/* Centred while it fits, filling and scrolling once it does not. */}
-      <div className="flex min-h-0 w-full min-w-0 max-w-md flex-col gap-3">
-        <div className="flex shrink-0 items-start gap-3 px-1">
-          <span className="bb-ft-empty-mark" aria-hidden="true">
-            <Icon name="Terminal" className="size-4" />
-          </span>
-          <div className="flex min-w-0 flex-col gap-0.5">
-            <h2 className="text-sm font-medium text-foreground">Start a shell</h2>
-            <p className="text-xs leading-relaxed text-muted-foreground">
-              Pick where it runs. Shells keep going while this window is hidden.
-            </p>
-          </div>
-        </div>
-        <ShellPicker
-          scopes={scopes}
-          recentScopeKeys={recentScopeKeys}
-          here={here}
-          showHosts={showHosts}
-          onPick={onPick}
-          fill
-          className="bb-ft-empty-picker min-h-0 flex-1"
-        />
-        <p className="bb-ft-hints shrink-0" aria-hidden="true">
-          <span>
-            <kbd className="bb-ft-kbd">Ctrl+`</kbd> show/hide
-          </span>
-          <span>
-            <kbd className="bb-ft-kbd">Ctrl+Shift+`</kbd> shell here
-          </span>
-          <span>
-            <kbd className="bb-ft-kbd">{MOD}F</kbd> find
-          </span>
-        </p>
-      </div>
-    </div>
-  );
-}
 
 export function FloatingTerminal() {
   const open = useSyncExternalStore(
@@ -206,21 +117,12 @@ export function FloatingTerminal() {
   const [fontOverride, setFontOverride] = useState<number | null>(loadFontOverride);
   const fontSize = fontOverride ?? settingFontSize;
   const [shortcutEnabled, setShortcutEnabled] = useState(true);
-  const [themeVersion, setThemeVersion] = useState(0);
-  const [fitVersion, setFitVersion] = useState(0);
-  /** The terminal's exact background, so the gutters around it match to the pixel. */
-  const [surface, setSurface] = useState<string | null>(null);
   const [ctrlArmed, setCtrlArmed] = useState(false);
-  /** Window mode only. Never persisted: a maximized session is a mood, not a layout. */
-  const [maximized, setMaximized] = useState(false);
   /** Whether the active tab sits at the newest output; drives the pill. */
   const [atBottom, setAtBottom] = useState(true);
   /** Output has landed below the parked view since it was parked. */
   const [newOutput, setNewOutput] = useState(false);
   const [selection, setSelection] = useState("");
-  const [findOpen, setFindOpen] = useState(false);
-  const [findOptions, setFindOptions] = useState<FindOptions>({});
-  const [findResults, setFindResults] = useState<{ index: number; count: number } | null>(null);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [newMenuOpen, setNewMenuOpen] = useState(false);
   const [menuAt, setMenuAt] = useState<{ x: number; y: number } | null>(null);
@@ -241,7 +143,6 @@ export function FloatingTerminal() {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const headerRef = useRef<HTMLDivElement | null>(null);
-  const edgeRefs = useRef(new Map<string, HTMLDivElement>());
   const pumps = useRef(new Map<string, TerminalPump>());
   /**
    * Restarts already in flight. The restart button and the Enter-at-a-dead-
@@ -251,59 +152,22 @@ export function FloatingTerminal() {
   const restarting = useRef(new Set<string>());
   /** Text waiting for a freshly opened shell's first prompt. */
   const pendingPaste = useRef<{ terminalId: string; text: string } | null>(null);
-  const maximizedRef = useRef(false);
-  maximizedRef.current = maximized;
+  const liveTabsRef = useRef(new Set<string>());
+  const pasteTimersRef = useRef(new Set<number>());
+  const revisionRef = useRef(0);
+  revisionRef.current = state.revision;
 
-  // Geometry lives in a ref (the drag handlers read and write it every pointer
-  // move) and is mirrored onto the element directly — re-rendering React 60
-  // times a second to move a window is the wrong tool.
-  const frameRef = useRef<Frame>(loadFrame());
+  const {
+    maximized,
+    toggleMaximize,
+    fitVersion,
+    onSnap,
+    onResetPosition,
+    setEdgeRef,
+  } = useWindowFrame({ rootRef, headerRef, mounted, open, sheet });
 
-  const applyFrame = useCallback((next: Frame) => {
-    const node = rootRef.current;
-    if (sheetRef.current) {
-      // Hand geometry back to the stylesheet. Inline styles outrank a class,
-      // so leaving the last desktop frame here would pin the sheet to a
-      // 760x460 box in the corner.
-      //
-      // And do not record the frame while the sheet owns layout. Every window
-      // resize runs the stored frame through clampFrame, so at phone width the
-      // remembered *desktop* geometry was being clamped to the phone's — a
-      // window that came back 393px wide the moment the viewport widened again.
-      if (node !== null) {
-        node.style.removeProperty("left");
-        node.style.removeProperty("top");
-        node.style.removeProperty("width");
-        node.style.removeProperty("height");
-      }
-      return;
-    }
-    frameRef.current = next;
-    if (node === null) return;
-    // Maximized paints its own geometry but must not overwrite the remembered
-    // frame — restore has to put the window back exactly where it was.
-    const rect = maximizedRef.current
-      ? {
-          x: MAX_GUTTER,
-          y: MAX_GUTTER,
-          width: window.innerWidth - 2 * MAX_GUTTER,
-          height: window.innerHeight - 2 * MAX_GUTTER,
-        }
-      : next;
-    node.style.left = `${rect.x}px`;
-    node.style.top = `${rect.y}px`;
-    node.style.width = `${rect.width}px`;
-    node.style.height = `${rect.height}px`;
-  }, []);
-
-  const commitFrame = useCallback(
-    (next: Frame) => {
-      applyFrame(next);
-      saveFrame(next);
-      setFitVersion((version) => version + 1);
-    },
-    [applyFrame],
-  );
+  const xtermTheme = useHostTheme(rootRef, mounted);
+  const surface = xtermTheme?.background ?? null;
 
   // ------------------------------------------------------------- server io
 
@@ -329,6 +193,20 @@ export function FloatingTerminal() {
     if (activeId === null) return null;
     return pumps.current.get(activeId) ?? null;
   }, []);
+
+  const {
+    findOpen,
+    findQuery,
+    findOptions,
+    findResults,
+    openFind,
+    closeFind,
+    onFindQueryChange,
+    onFindOptionsChange,
+    onFindNext,
+    onFindPrevious,
+    onSearchResults,
+  } = useTerminalFind({ activeId: state.activeId, activePump, pumps });
 
   /**
    * Pull the server's view of the world. Its tab list is the only thing that
@@ -366,6 +244,7 @@ export function FloatingTerminal() {
     async (scopeKey: string, label?: string): Promise<string | null> => {
       setStarting(label ?? "a new directory");
       try {
+        setSuppressTerminalFocus(false);
         const result = await rpc.call("openTab", { scopeKey, ...geometry() });
         dispatch({
           type: "synced",
@@ -433,6 +312,7 @@ export function FloatingTerminal() {
       if (restarting.current.has(terminalId)) return;
       restarting.current.add(terminalId);
       try {
+        setSuppressTerminalFocus(false);
         const result = await rpc.call("restartTab", {
           terminalId,
           ...geometry(),
@@ -486,10 +366,6 @@ export function FloatingTerminal() {
   );
 
   useEffect(() => {
-    if (sheet) setMaximized(false);
-  }, [sheet]);
-
-  useEffect(() => {
     setCtrlArmed(false);
   }, [state.activeId]);
 
@@ -497,9 +373,16 @@ export function FloatingTerminal() {
     windowController.setTabCount(state.tabs.length);
   }, [state.tabs.length]);
 
+  const [suppressTerminalFocus, setSuppressTerminalFocus] = useState(false);
+
   const selectTab = useCallback(
-    (terminalId: string) => {
+    (terminalId: string, options?: { focusTerminal?: boolean }) => {
+      const focusTerminal = options?.focusTerminal ?? true;
+      setSuppressTerminalFocus(!focusTerminal);
       dispatch({ type: "activated", terminalId });
+      if (focusTerminal && terminalId === activeIdRef.current) {
+        pumps.current.get(terminalId)?.focus();
+      }
       void rpc.call("setActiveTab", { terminalId }).catch(() => {
         // Persistence only; the client already switched.
       });
@@ -548,11 +431,31 @@ export function FloatingTerminal() {
   }, [mounted, armed]);
 
   // Every open re-syncs: directories change, and a shell can die while the
-  // window is hidden.
+  // window is hidden. While open, realtime signals from other clients/devices
+  // also trigger a sync when their revision is newer than ours.
   useEffect(() => {
     if (!open) return;
     void sync();
+    return windowController.subscribeRemoteTabs((remoteRevision) => {
+      if (remoteRevision === null || remoteRevision > revisionRef.current) {
+        void sync();
+      }
+    });
   }, [open, sync]);
+
+  // Drop focus and close transient overlays immediately when hiding the window
+  // so no modal trap (e.g. ShortcutsPanel) stays active inside the inert dialog.
+  useEffect(() => {
+    if (open) return;
+    setShortcutsOpen(false);
+    setRenamingId(null);
+    setMenuAt(null);
+    setSuppressTerminalFocus(false);
+    const active = document.activeElement as HTMLElement | null;
+    if (active !== null && rootRef.current?.contains(active)) {
+      active.blur();
+    }
+  }, [open]);
 
   // "Here" follows the route while the window is open, and is re-asked on
   // every open: a thread's worktree can be created after the thread is.
@@ -566,89 +469,6 @@ export function FloatingTerminal() {
       cancelled = true;
     };
   }, [open, context, resolveHere]);
-
-  // ------------------------------------------------------------- gestures
-
-  useEffect(() => {
-    const header = headerRef.current;
-    // A sheet is pinned to the viewport, and a drag handle across its top would
-    // only compete with the scroll gesture underneath it. A maximized window
-    // has nowhere to be dragged to.
-    if (header === null || sheet || maximized) return;
-    const aborter = new AbortController();
-    const options = {
-      getFrame: () => frameRef.current,
-      onChange: applyFrame,
-      onCommit: commitFrame,
-      onActive: (gesture: "drag" | "resize" | null) => {
-        const node = rootRef.current;
-        if (node === null) return;
-        if (gesture === null) delete node.dataset.gesture;
-        else node.dataset.gesture = gesture;
-      },
-    };
-    installDrag(header, options, aborter.signal);
-    for (const edge of RESIZE_EDGES) {
-      const node = edgeRefs.current.get(edge);
-      if (node !== undefined) {
-        installResize(node, edge, options, aborter.signal);
-      }
-    }
-    return () => aborter.abort();
-  }, [applyFrame, commitFrame, mounted, sheet, maximized]);
-
-  // ---------------------------------------------------------- environment
-
-  useEffect(() => {
-    // Coming back from the sheet, re-read the window's own geometry rather than
-    // trusting memory: a frame first computed while the viewport was phone-sized
-    // (a session that started narrow and was widened) would otherwise become a
-    // 360px desktop window. Storage holds the last committed drag, or nothing,
-    // in which case loadFrame derives the default for the viewport we are in now.
-    applyFrame(sheet ? frameRef.current : loadFrame());
-    setFitVersion((version) => version + 1);
-  }, [applyFrame, mounted, sheet, maximized]);
-
-  useEffect(() => {
-    if (!open) return;
-    applyFrame(clampFrame(frameRef.current));
-    setFitVersion((version) => version + 1);
-  }, [open, applyFrame]);
-
-  useEffect(() => {
-    const onResize = () => applyFrame(clampFrame(frameRef.current));
-    window.addEventListener("resize", onResize);
-    return () => window.removeEventListener("resize", onResize);
-  }, [applyFrame]);
-
-  // Only the sheet needs this: a desktop window is never covered by a keyboard,
-  // and writing the custom properties there would fight the inline geometry.
-  useEffect(() => {
-    const node = rootRef.current;
-    if (!sheet || node === null) return;
-    return trackVisualViewport(node, () => {
-      // The box just changed under xterm; the pump's ResizeObserver catches the
-      // height, this makes sure the active tab is scrolled back to the prompt.
-      setFitVersion((version) => version + 1);
-    });
-  }, [sheet, mounted]);
-
-  useEffect(() => {
-    const observer = new MutationObserver(() =>
-      setThemeVersion((version) => version + 1),
-    );
-    observer.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ["class", "style", "data-theme"],
-    });
-    return () => observer.disconnect();
-  }, []);
-
-  useEffect(() => {
-    const node = rootRef.current;
-    if (!mounted || node === null) return;
-    setSurface(resolveTerminalTheme(node).xterm.background ?? null);
-  }, [mounted, themeVersion]);
 
   const openHereRef = useRef(openHere);
   openHereRef.current = openHere;
@@ -673,19 +493,27 @@ export function FloatingTerminal() {
 
   // --------------------------------------------------------------- render
 
+  const scheduleSettledPaste = useCallback((terminalId: string, text: string) => {
+    const timer = window.setTimeout(() => {
+      pasteTimersRef.current.delete(timer);
+      const pump = pumps.current.get(terminalId);
+      if (pump !== undefined) pasteInto(pump, text);
+    }, FIRST_PROMPT_SETTLE_MS);
+    pasteTimersRef.current.add(timer);
+  }, []);
+
   const onStatus = useCallback(
     (terminalId: string, status: TabStatus, detail: string | null) => {
+      if (status === "live") liveTabsRef.current.add(terminalId);
+      else liveTabsRef.current.delete(terminalId);
       dispatch({ type: "status", terminalId, status, detail });
       const waiting = pendingPaste.current;
       if (status === "live" && waiting?.terminalId === terminalId) {
         pendingPaste.current = null;
-        window.setTimeout(() => {
-          const pump = pumps.current.get(terminalId);
-          if (pump !== undefined) pasteInto(pump, waiting.text);
-        }, FIRST_PROMPT_SETTLE_MS);
+        scheduleSettledPaste(terminalId, waiting.text);
       }
     },
-    [],
+    [scheduleSettledPaste],
   );
 
   const onPumpReady = useCallback((terminalId: string, pump: TerminalPump) => {
@@ -694,7 +522,16 @@ export function FloatingTerminal() {
 
   const onPumpGone = useCallback((terminalId: string) => {
     pumps.current.delete(terminalId);
+    liveTabsRef.current.delete(terminalId);
   }, []);
+
+  useEffect(
+    () => () => {
+      for (const timer of pasteTimersRef.current) window.clearTimeout(timer);
+      pasteTimersRef.current.clear();
+    },
+    [],
+  );
 
   const onRequestRestart = useCallback(
     (terminalId: string) => void restartTab(terminalId),
@@ -766,80 +603,6 @@ export function FloatingTerminal() {
     }, 0);
   }, [activePump]);
 
-  // ----------------------------------------------------------- find in tab
-  const [findQuery, setFindQuery] = useState("");
-  const findQueryRef = useRef("");
-  findQueryRef.current = findQuery;
-  const findOptionsRef = useRef<FindOptions>({});
-  findOptionsRef.current = findOptions;
-
-  const openFind = useCallback(() => {
-    if (activePump()?.searchAvailable() !== true) return;
-    setFindOpen(true);
-  }, [activePump]);
-
-  const closeFind = useCallback(() => {
-    setFindOpen(false);
-    setFindResults(null);
-    const pump = activePump();
-    pump?.clearSearch();
-    pump?.focus();
-  }, [activePump]);
-
-  const onFindQueryChange = useCallback(
-    (query: string) => {
-      setFindQuery(query);
-      const pump = activePump();
-      if (pump === null) return;
-      if (query === "") {
-        pump.clearSearch();
-        setFindResults(null);
-        return;
-      }
-      pump.findNext(query, findOptionsRef.current, true);
-    },
-    [activePump],
-  );
-
-  const onFindOptionsChange = useCallback(
-    (options: FindOptions) => {
-      setFindOptions(options);
-      const pump = activePump();
-      if (pump === null || findQueryRef.current === "") return;
-      pump.clearSearch();
-      pump.findNext(findQueryRef.current, options, true);
-    },
-    [activePump],
-  );
-
-  const onFindNext = useCallback(() => {
-    activePump()?.findNext(findQueryRef.current, findOptionsRef.current);
-  }, [activePump]);
-
-  const onFindPrevious = useCallback(() => {
-    activePump()?.findPrevious(findQueryRef.current, findOptionsRef.current);
-  }, [activePump]);
-
-  const onSearchResults = useCallback(
-    (_terminalId: string, results: { index: number; count: number } | null) => {
-      setFindResults(results);
-    },
-    [],
-  );
-
-  // A search belongs to the buffer it ran in; switching tabs closes it rather
-  // than replaying a stale query over a different shell.
-  const lastActiveRef = useRef<string | null>(null);
-  useEffect(() => {
-    const previous = lastActiveRef.current;
-    lastActiveRef.current = state.activeId;
-    if (previous !== null && previous !== state.activeId) {
-      pumps.current.get(previous)?.clearSearch();
-      setFindOpen(false);
-      setFindResults(null);
-    }
-  }, [state.activeId]);
-
   const onScrollState = useCallback(
     (terminalId: string, tabAtBottom: boolean, tabNewOutput: boolean) => {
       if (terminalId !== activeIdRef.current) return;
@@ -908,9 +671,7 @@ export function FloatingTerminal() {
     if (pump === null) return;
     const picked = pump.getSelection();
     const text =
-      picked.trim() !== ""
-        ? picked
-        : pump.allText().split("\n").slice(-AGENT_TAIL_LINES).join("\n");
+      picked.trim() !== "" ? picked : pump.tailText(AGENT_TAIL_LINES);
     pump.clearSelection();
     sendToAgent(text);
   }, [activePump, sendToAgent]);
@@ -945,6 +706,14 @@ export function FloatingTerminal() {
     pump?.focus();
   }, [activePump]);
 
+  const duplicateActiveTab = useCallback(() => {
+    const current = tabsRef.current.find(
+      (tab) => tab.terminalId === activeIdRef.current,
+    );
+    if (current === undefined) return;
+    void openTab(current.scopeKey, current.label);
+  }, [openTab]);
+
   // -------------------------------------------------------- commands from bb
 
   const handleCommand = useCallback(
@@ -972,7 +741,13 @@ export function FloatingTerminal() {
               toast("Copied — pick a directory and paste it into the new shell.");
               return;
             }
-            pendingPaste.current = { terminalId, text: command.text };
+            // Guard against a fast local WebSocket attaching and reporting
+            // "live" before this promise continuation ran.
+            if (liveTabsRef.current.has(terminalId)) {
+              scheduleSettledPaste(terminalId, command.text);
+            } else {
+              pendingPaste.current = { terminalId, text: command.text };
+            }
           });
           return;
         }
@@ -985,9 +760,36 @@ export function FloatingTerminal() {
         case "find":
           window.requestAnimationFrame(openFind);
           return;
+        case "close":
+          if (activeIdRef.current !== null) void closeTab(activeIdRef.current);
+          return;
+        case "duplicate":
+          duplicateActiveTab();
+          return;
+        case "rename":
+          window.requestAnimationFrame(() => {
+            if (activeIdRef.current !== null) setRenamingId(activeIdRef.current);
+          });
+          return;
+        case "next-tab":
+          cycleTab(1);
+          return;
+        case "prev-tab":
+          cycleTab(-1);
+          return;
       }
     },
-    [openHere, activePump, restartTab, clearActive, openFind],
+    [
+      openHere,
+      activePump,
+      scheduleSettledPaste,
+      restartTab,
+      clearActive,
+      openFind,
+      closeTab,
+      duplicateActiveTab,
+      cycleTab,
+    ],
   );
 
   useEffect(() => windowController.setHandler(handleCommand), [handleCommand]);
@@ -1038,14 +840,6 @@ export function FloatingTerminal() {
     saveFontOverride(value);
   }, []);
 
-  const onSnap = useCallback(
-    (target: SnapTarget) => {
-      setMaximized(false);
-      commitFrame(snapFrame(target));
-    },
-    [commitFrame],
-  );
-
   // A bare ~ means nothing once there is more than one machine.
   const showHosts = new Set(scopes.map((scope) => scope.hostName)).size > 1;
   const activeTab = state.tabs.find((tab) => tab.terminalId === state.activeId) ?? null;
@@ -1075,6 +869,7 @@ export function FloatingTerminal() {
         aria-modal="false"
         aria-label="Floating terminal"
         aria-hidden={!open}
+        inert={!open}
         data-state={open && armed ? "open" : "closed"}
         data-layout={sheet ? "sheet" : "window"}
         data-maximized={maximized ? "" : undefined}
@@ -1094,7 +889,7 @@ export function FloatingTerminal() {
               if (sheet) return;
               const target = event.target as HTMLElement | null;
               if (target?.closest("[data-no-drag]") != null) return;
-              setMaximized((value) => !value);
+              toggleMaximize();
             }}
           >
             <TabBar
@@ -1109,7 +904,7 @@ export function FloatingTerminal() {
                   ? null
                   : {
                       on: maximized,
-                      toggle: () => setMaximized((value) => !value),
+                      toggle: toggleMaximize,
                     }
               }
               newMenuOpen={newMenuOpen}
@@ -1139,6 +934,7 @@ export function FloatingTerminal() {
                   onRename={() => {
                     if (activeTab !== null) setRenamingId(activeTab.terminalId);
                   }}
+                  onDuplicate={duplicateActiveTab}
                   onRestart={() => {
                     if (state.activeId !== null) void restartTab(state.activeId);
                   }}
@@ -1154,8 +950,9 @@ export function FloatingTerminal() {
                       ? null
                       : {
                           maximized,
-                          onToggleMaximize: () => setMaximized((value) => !value),
+                          onToggleMaximize: toggleMaximize,
                           onSnap,
+                          onReset: onResetPosition,
                         }
                   }
                   onShortcuts={() => setShortcutsOpen(true)}
@@ -1183,7 +980,13 @@ export function FloatingTerminal() {
                       : "background"
                 }
                 fontSize={fontSize}
-                themeVersion={themeVersion}
+                theme={xtermTheme}
+                suppressAutoFocus={
+                  suppressTerminalFocus ||
+                  renamingId !== null ||
+                  shortcutsOpen ||
+                  findOpen
+                }
                 fitVersion={fitVersion}
                 onStatus={onStatus}
                 onTitle={onTitle}
@@ -1290,7 +1093,14 @@ export function FloatingTerminal() {
               <ShortcutsPanel
                 onClose={() => {
                   setShortcutsOpen(false);
-                  activePump()?.focus();
+                  const pump = activePump();
+                  if (pump !== null) {
+                    pump.focus();
+                  } else {
+                    rootRef.current
+                      ?.querySelector<HTMLElement>('[aria-label="More actions"]')
+                      ?.focus();
+                  }
                 }}
               />
             ) : null}
@@ -1308,10 +1118,7 @@ export function FloatingTerminal() {
           : RESIZE_EDGES.map((edge) => (
               <div
                 key={edge}
-                ref={(node) => {
-                  if (node === null) edgeRefs.current.delete(edge);
-                  else edgeRefs.current.set(edge, node);
-                }}
+                ref={(node) => setEdgeRef(edge, node)}
                 className="bb-ft-edge"
                 data-bb-ft-edge={edge}
                 aria-hidden="true"
@@ -1339,4 +1146,3 @@ function pasteInto(pump: TerminalPump, text: string): void {
   pump.paste(text);
   pump.focus();
 }
-

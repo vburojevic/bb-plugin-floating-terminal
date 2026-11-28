@@ -19,6 +19,9 @@
 //     The client applies a snapshot only if it is newer than the last one it
 //     applied, so a slow `init` can never resurrect a closed tab or drop a
 //     freshly opened one just because it started earlier.
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { worktreeLabel } from "./lib/scopes";
 import { meaningfulShellTitle } from "./lib/terminal-io";
@@ -26,6 +29,9 @@ import { z } from "zod";
 
 /** Cap on the scrollback replayed when the window (re)attaches to a session. */
 const REPLAY_TAIL_BYTES = 256_000;
+/** HTTP route that serves the bundled Nerd Font symbols lazily as binary WOFF2. */
+const FONT_ROUTE_PATH = "/fonts/nerd-symbols.woff2";
+const FONT_CACHE_CONTROL = "public, max-age=31536000, immutable";
 
 const scopeSchema = z.object({
   /** Stable id: `home:<hostId>` or `project:<projectId>`. */
@@ -225,12 +231,61 @@ const SNAPSHOT_TTL_MS = 4000;
 /** A thread's environment changes rarely; a worktree's state a little more often. */
 const THREAD_ENV_TTL_MS = 30_000;
 const ENV_SCOPE_TTL_MS = 5000;
+const THREAD_ENV_MAX_ENTRIES = 500;
+const ENV_SCOPE_MAX_ENTRIES = 200;
+const STATUS_MAX_ENTRIES = 200;
 
 class SdkTimeoutError extends Error {
   constructor(label: string, ms: number) {
     super(`${label} timed out after ${ms}ms`);
     this.name = "SdkTimeoutError";
   }
+}
+
+/** Small bounded TTL cache so long-running bb sessions never leak map entries. */
+class TtlCache<K, V> {
+  private readonly entries = new Map<K, { at: number; value: V }>();
+
+  constructor(
+    private readonly ttlMs: number,
+    private readonly maxEntries: number,
+  ) {}
+
+  get(key: K): V | undefined {
+    const entry = this.entries.get(key);
+    if (entry === undefined) return undefined;
+    if (Date.now() - entry.at >= this.ttlMs) {
+      this.entries.delete(key);
+      return undefined;
+    }
+    return entry.value;
+  }
+
+  set(key: K, value: V): void {
+    const now = Date.now();
+    this.entries.delete(key);
+    this.entries.set(key, { at: now, value });
+    if (this.entries.size <= this.maxEntries) return;
+    for (const [candidate, entry] of this.entries) {
+      if (now - entry.at >= this.ttlMs) this.entries.delete(candidate);
+    }
+    while (this.entries.size > this.maxEntries) {
+      const oldest = this.entries.keys().next().value;
+      if (oldest === undefined) break;
+      this.entries.delete(oldest);
+    }
+  }
+
+  delete(key: K): void {
+    this.entries.delete(key);
+  }
+}
+
+function isAbortLikeError(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    (error.name === "TimeoutError" || error.name === "AbortError")
+  );
 }
 
 function withTimeout<T>(
@@ -259,6 +314,63 @@ function withTimeout<T>(
   });
 }
 
+/**
+ * Run an SDK call that accepts `signal`, cancelling the underlying request on
+ * timeout (or caller disconnect) instead of abandoning it in flight.
+ */
+async function withSdkSignal<T>(
+  work: (signal: AbortSignal) => Promise<T>,
+  ms: number,
+  label: string,
+  parentSignal?: AbortSignal,
+): Promise<T> {
+  const timeoutSignal = AbortSignal.timeout(ms);
+  const signal =
+    parentSignal === undefined
+      ? timeoutSignal
+      : AbortSignal.any([parentSignal, timeoutSignal]);
+  try {
+    return await withTimeout(work(signal), ms, label);
+  } catch (error) {
+    if (error instanceof SdkTimeoutError) throw error;
+    if (timeoutSignal.aborted || (isAbortLikeError(error) && !parentSignal?.aborted)) {
+      throw new SdkTimeoutError(label, ms);
+    }
+    throw error;
+  }
+}
+
+interface FontAsset {
+  bytes: Uint8Array<ArrayBuffer>;
+  etag: string;
+}
+
+let cachedFontAsset: FontAsset | null | undefined;
+
+/**
+ * Resolve `fonts/nerd-symbols.woff2` whether running directly from `server.ts`
+ * (path install) or from the built `dist/server.js` bundle (git/npm install).
+ */
+function loadFontAsset(): FontAsset | null {
+  if (cachedFontAsset !== undefined) return cachedFontAsset;
+  const candidates = [
+    new URL("./fonts/nerd-symbols.woff2", import.meta.url),
+    new URL("../fonts/nerd-symbols.woff2", import.meta.url),
+  ];
+  for (const candidate of candidates) {
+    const filePath = fileURLToPath(candidate);
+    if (!existsSync(filePath)) continue;
+    const raw = readFileSync(filePath);
+    const bytes = new Uint8Array(new ArrayBuffer(raw.byteLength));
+    bytes.set(raw);
+    const etag = `"${createHash("sha256").update(raw).digest("hex").slice(0, 16)}"`;
+    cachedFontAsset = { bytes, etag };
+    return cachedFontAsset;
+  }
+  cachedFontAsset = null;
+  return null;
+}
+
 const TABS_KEY = "open-tabs";
 const RECENT_KEY = "recent-scopes";
 /** Enough to be useful as suggestions without becoming a second history UI. */
@@ -285,6 +397,46 @@ export default async function plugin(bb: BbPluginApi) {
     },
   });
 
+  function serveFont(method: "GET" | "HEAD") {
+    return (context: { req: { header: (name: string) => string | undefined } }): Response => {
+      const asset = loadFontAsset();
+      if (asset === null) {
+        return new Response("Font asset not found", { status: 404 });
+      }
+      const headers = new Headers({
+        "content-type": "font/woff2",
+        "cache-control": FONT_CACHE_CONTROL,
+        etag: asset.etag,
+        "x-content-type-options": "nosniff",
+      });
+      const ifNoneMatch = context.req.header("if-none-match");
+      if (
+        ifNoneMatch !== undefined &&
+        ifNoneMatch
+          .split(",")
+          .some((tag) => tag.trim().replace(/^W\//, "") === asset.etag)
+      ) {
+        return new Response(null, { status: 304, headers });
+      }
+      headers.set("content-length", String(asset.bytes.byteLength));
+      return new Response(method === "HEAD" ? null : asset.bytes, {
+        status: 200,
+        headers,
+      });
+    };
+  }
+
+  bb.http.route("GET", FONT_ROUTE_PATH, serveFont("GET"), { auth: "local" });
+  bb.http.route("HEAD", FONT_ROUTE_PATH, serveFont("HEAD"), { auth: "local" });
+
+  function publishTabs(revision: number): void {
+    try {
+      bb.realtime.publish("tabs", { revision });
+    } catch {
+      // Realtime signals are best-effort; open clients still resync on focus/open.
+    }
+  }
+
   // Serializes every read-modify-write of the tab list. Plugin handlers share
   // one Node process, so a promise chain is a sufficient mutex.
   let mutations: Promise<unknown> = Promise.resolve();
@@ -300,21 +452,32 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   /**
-   * Every directory a tab can open in: each project's default checkout, plus
-   * one home entry per machine. Labels stay short — the picker and the tab
-   * strip both group or qualify by machine themselves.
+   * Every directory a tab can open in: every checkout source of each project
+   * across connected machines, plus one home entry per machine. Labels stay
+   * short — the picker and the tab strip both group or qualify by machine
+   * themselves.
    */
   let scopesCache: { at: number; scopes: Scope[] } | null = null;
 
-  async function listScopes(): Promise<Scope[]> {
+  async function listScopes(parentSignal?: AbortSignal): Promise<Scope[]> {
     if (scopesCache !== null && Date.now() - scopesCache.at < SCOPES_TTL_MS) {
       return scopesCache.scopes;
     }
     let hosts, projects;
     try {
       [hosts, projects] = await Promise.all([
-        withTimeout(bb.sdk.hosts.list(), SDK_TIMEOUT_MS, "hosts.list"),
-        withTimeout(bb.sdk.projects.list(), SDK_TIMEOUT_MS, "projects.list"),
+        withSdkSignal(
+          (signal) => bb.sdk.hosts.list({ signal }),
+          SDK_TIMEOUT_MS,
+          "hosts.list",
+          parentSignal,
+        ),
+        withSdkSignal(
+          (signal) => bb.sdk.projects.list({ signal }),
+          SDK_TIMEOUT_MS,
+          "projects.list",
+          parentSignal,
+        ),
       ]);
     } catch (error) {
       // Serve stale scopes rather than block the handler behind a slow call.
@@ -325,20 +488,42 @@ export default async function plugin(bb: BbPluginApi) {
     const scopes: Scope[] = [];
 
     for (const project of projects) {
-      const source =
+      const defaultSource =
         project.sources.find((entry) => entry.isDefault) ?? project.sources[0];
-      if (source === undefined) continue;
-      const host = hostsById.get(source.hostId);
-      scopes.push({
-        key: `project:${project.id}`,
-        label: project.name,
-        detail: source.path,
-        hostId: source.hostId,
-        hostName: host?.name ?? source.hostId,
-        cwd: source.path,
-        online: host?.status === "connected",
-        kind: "project",
-      });
+      if (defaultSource === undefined) continue;
+      const seenSources = new Set<string>();
+      const seenKeys = new Set<string>();
+      let sourceIndex = 0;
+      const orderedSources = [
+        defaultSource,
+        ...project.sources.filter((entry) => entry !== defaultSource),
+      ];
+      for (const source of orderedSources) {
+        const dedupeKey = `${source.hostId}\0${source.path}`;
+        if (seenSources.has(dedupeKey)) continue;
+        seenSources.add(dedupeKey);
+        const host = hostsById.get(source.hostId);
+        // Keep `project:<id>` on the default source for backward compatibility
+        // with stored tabs and recents; secondary machine checkouts get a
+        // host-qualified key so multi-machine projects stay reachable.
+        const baseKey =
+          source === defaultSource
+            ? `project:${project.id}`
+            : `project:${project.id}:${source.hostId}`;
+        const key = seenKeys.has(baseKey) ? `${baseKey}:${sourceIndex}` : baseKey;
+        seenKeys.add(key);
+        sourceIndex += 1;
+        scopes.push({
+          key,
+          label: project.name,
+          detail: source.path,
+          hostId: source.hostId,
+          hostName: host?.name ?? source.hostId,
+          cwd: source.path,
+          online: host?.status === "connected",
+          kind: "project",
+        });
+      }
     }
 
     for (const host of hosts) {
@@ -358,47 +543,57 @@ export default async function plugin(bb: BbPluginApi) {
     return scopes;
   }
 
-  const threadEnvCache = new Map<string, { at: number; environmentId: string | null }>();
-  const envScopeCache = new Map<string, { at: number; scope: Scope | null }>();
+  const threadEnvCache = new TtlCache<string, string | null>(
+    THREAD_ENV_TTL_MS,
+    THREAD_ENV_MAX_ENTRIES,
+  );
+  const envScopeCache = new TtlCache<string, Scope | null>(
+    ENV_SCOPE_TTL_MS,
+    ENV_SCOPE_MAX_ENTRIES,
+  );
 
   function basename(path: string): string {
     const segments = path.split("/").filter((part) => part !== "");
     return segments[segments.length - 1] ?? path;
   }
 
-  async function threadEnvironmentId(threadId: string): Promise<string | null> {
+  async function threadEnvironmentId(
+    threadId: string,
+    parentSignal?: AbortSignal,
+  ): Promise<string | null> {
     const cached = threadEnvCache.get(threadId);
-    if (cached !== undefined && Date.now() - cached.at < THREAD_ENV_TTL_MS) {
-      return cached.environmentId;
-    }
-    const result = (await withTimeout(
-      bb.sdk.threads.get({ threadId }),
+    if (cached !== undefined) return cached;
+    const result = (await withSdkSignal(
+      (signal) => bb.sdk.threads.get({ threadId, signal }),
       SDK_TIMEOUT_MS,
       "threads.get",
+      parentSignal,
     )) as { environmentId?: string | null; thread?: { environmentId?: string | null } };
     const environmentId =
       result.environmentId ?? result.thread?.environmentId ?? null;
-    threadEnvCache.set(threadId, { at: Date.now(), environmentId });
+    threadEnvCache.set(threadId, environmentId);
     return environmentId;
   }
 
   /**
-   * The directory an environment lives in, as a scope. When it is the
-   * project's default checkout the project's own scope comes back instead, so
-   * "Here" and the project row are one entry — same recents, same tab label.
+   * The directory an environment lives in, as a scope. When it is one of the
+   * project's checkouts that project scope comes back instead, so "Here" and
+   * the project row are one entry — same recents, same tab label.
    */
-  async function environmentScope(environmentId: string): Promise<Scope | null> {
+  async function environmentScope(
+    environmentId: string,
+    parentSignal?: AbortSignal,
+  ): Promise<Scope | null> {
     const cached = envScopeCache.get(environmentId);
-    if (cached !== undefined && Date.now() - cached.at < ENV_SCOPE_TTL_MS) {
-      return cached.scope;
-    }
+    if (cached !== undefined) return cached;
     const [environment, scopes] = await Promise.all([
-      withTimeout(
-        bb.sdk.environments.get({ environmentId }),
+      withSdkSignal(
+        (signal) => bb.sdk.environments.get({ environmentId, signal }),
         SDK_TIMEOUT_MS,
         "environments.get",
+        parentSignal,
       ),
-      listScopes(),
+      listScopes(parentSignal),
     ]);
     let scope: Scope | null = null;
     if (environment.path !== null && environment.status === "ready") {
@@ -425,7 +620,7 @@ export default async function plugin(bb: BbPluginApi) {
         kind: "worktree",
       };
     }
-    envScopeCache.set(environmentId, { at: Date.now(), scope });
+    envScopeCache.set(environmentId, scope);
     return scope;
   }
 
@@ -471,10 +666,10 @@ export default async function plugin(bb: BbPluginApi) {
   /** Last tab state we successfully resolved, per terminal id. */
   const lastKnownTabs = new Map<string, Tab>();
   /** Last status `terminals.get` reported, per terminal id, for idle reads. */
-  const statusCache = new Map<
+  const statusCache = new TtlCache<
     string,
-    { at: number; status: string; exitCode: number | null }
-  >();
+    { status: string; exitCode: number | null }
+  >(STATUS_TTL_MS, STATUS_MAX_ENTRIES);
   /** When the tab list was last verified against the live sessions. */
   let lastVerifiedAt = 0;
 
@@ -483,7 +678,7 @@ export default async function plugin(bb: BbPluginApi) {
     status: string,
     exitCode: number | null,
   ): void {
-    statusCache.set(terminalId, { at: Date.now(), status, exitCode });
+    statusCache.set(terminalId, { status, exitCode });
   }
 
   function forgetTab(terminalId: string): void {
@@ -518,7 +713,10 @@ export default async function plugin(bb: BbPluginApi) {
    * session die. Always call inside `serialize` — a verification writes back
    * the pruned list.
    */
-  async function snapshot(): Promise<Snapshot> {
+  async function snapshot(
+    parentSignal?: AbortSignal,
+    ignoredTitles?: ReadonlyMap<string, string>,
+  ): Promise<Snapshot> {
     const stored = await readStoredTabs();
     if (
       Date.now() - lastVerifiedAt < SNAPSHOT_TTL_MS &&
@@ -534,12 +732,16 @@ export default async function plugin(bb: BbPluginApi) {
         storedActive,
       );
     }
-    return verifiedSnapshot(stored);
+    return verifiedSnapshot(stored, parentSignal, ignoredTitles);
   }
 
-  async function verifiedSnapshot(stored: StoredTab[]): Promise<Snapshot> {
+  async function verifiedSnapshot(
+    stored: StoredTab[],
+    parentSignal?: AbortSignal,
+    ignoredTitles?: ReadonlyMap<string, string>,
+  ): Promise<Snapshot> {
     const [scopes, storedActive] = await Promise.all([
-      listScopes(),
+      listScopes(parentSignal),
       bb.storage.kv.get<string>(ACTIVE_TAB_KEY),
     ]);
 
@@ -550,10 +752,12 @@ export default async function plugin(bb: BbPluginApi) {
     const resolved = await Promise.all(
       stored.map(async (entry) => {
         try {
-          const session = await withTimeout(
-            bb.sdk.terminals.get({ terminalId: entry.terminalId }),
+          const session = await withSdkSignal(
+            (signal) =>
+              bb.sdk.terminals.get({ terminalId: entry.terminalId, signal }),
             SDK_TIMEOUT_MS,
             "terminals.get",
+            parentSignal,
           );
           rememberStatus(session.id, session.status, session.exitCode);
           if (!isLiveStatus(session.status)) return null;
@@ -562,6 +766,8 @@ export default async function plugin(bb: BbPluginApi) {
           const label =
             entry.label ?? scope?.label ?? labelFromCwd(session.initialCwd);
           const hostName = entry.hostName ?? scope?.hostName ?? "";
+          const customName = entry.name ?? null;
+          const ignoredTitle = ignoredTitles?.get(entry.terminalId);
           const tab: Tab = {
             terminalId: session.id,
             scopeKey: entry.scopeKey,
@@ -570,17 +776,28 @@ export default async function plugin(bb: BbPluginApi) {
             cwd: session.initialCwd,
             status: session.status,
             exitCode: session.exitCode,
-            shellTitle: meaningfulShellTitle(session.title, {
-              label,
-              defaultTitle: defaultTitle(label, hostName),
-              cwd: session.initialCwd,
-            }),
-            customName: entry.name ?? null,
+            // A user-named tab owns the bb session title; do not echo that
+            // custom name (or one just cleared in nameTab) back as an OSC title.
+            shellTitle:
+              customName !== null ||
+              (ignoredTitle !== undefined && session.title === ignoredTitle)
+                ? null
+                : meaningfulShellTitle(session.title, {
+                    label,
+                    defaultTitle: defaultTitle(label, hostName),
+                    cwd: session.initialCwd,
+                  }),
+            customName,
           };
           lastKnownTabs.set(tab.terminalId, tab);
           return tab;
         } catch (error) {
-          if (error instanceof SdkTimeoutError) {
+          if (parentSignal?.aborted) {
+            // Caller disconnected mid-verification: bail out without mutating
+            // shared caches or pruning live tabs from kv.
+            throw error;
+          }
+          if (error instanceof SdkTimeoutError || isAbortLikeError(error)) {
             // Slow, not gone: keep the tab on its last known state rather
             // than pruning a live session just because the host is laggy.
             sawTimeout = true;
@@ -593,6 +810,11 @@ export default async function plugin(bb: BbPluginApi) {
         }
       }),
     );
+    if (parentSignal?.aborted) {
+      throw parentSignal.reason instanceof Error
+        ? parentSignal.reason
+        : new DOMException("The operation was aborted.", "AbortError");
+    }
     const tabs: Tab[] = resolved.filter((tab): tab is Tab => tab !== null);
 
     let revision = (await bb.storage.kv.get<number>(REVISION_KEY)) ?? 0;
@@ -604,6 +826,7 @@ export default async function plugin(bb: BbPluginApi) {
         stored.filter((entry) => kept.has(entry.terminalId)),
       );
       revision = await bumpRevision();
+      publishTabs(revision);
     }
 
     // A timed-out host answered from last-known state; retrying inside the
@@ -612,10 +835,13 @@ export default async function plugin(bb: BbPluginApi) {
     return finishSnapshot(tabs, revision, storedActive);
   }
 
-  async function requireScope(scopeKey: string): Promise<Scope> {
+  async function requireScope(
+    scopeKey: string,
+    parentSignal?: AbortSignal,
+  ): Promise<Scope> {
     const scope = scopeKey.startsWith("env:")
-      ? await environmentScope(scopeKey.slice("env:".length)).catch(() => null)
-      : (await listScopes()).find((entry) => entry.key === scopeKey);
+      ? await environmentScope(scopeKey.slice("env:".length), parentSignal).catch(() => null)
+      : (await listScopes(parentSignal)).find((entry) => entry.key === scopeKey);
     if (scope === undefined || scope === null) {
       throw new Error("That directory is no longer available.");
     }
@@ -629,14 +855,16 @@ export default async function plugin(bb: BbPluginApi) {
     scope: Scope,
     cols: number,
     rows: number,
+    customName: string | null = null,
   ): Promise<Tab> {
     const created = await withTimeout(
       bb.sdk.terminals.create({
         cols,
         rows,
         scope: { kind: "host_path", hostId: scope.hostId, cwd: scope.cwd },
-        // `bb terminal list` has no grouping to lean on, so name the machine here.
-        title: defaultTitle(scope.label, scope.hostName),
+        // `bb terminal list` has no grouping to lean on, so name the machine here
+        // unless the user already gave the tab a custom name.
+        title: customName ?? defaultTitle(scope.label, scope.hostName),
       }),
       CREATE_TIMEOUT_MS,
       "terminals.create",
@@ -651,7 +879,7 @@ export default async function plugin(bb: BbPluginApi) {
       status: created.status,
       exitCode: created.exitCode,
       shellTitle: null,
-      customName: null,
+      customName,
     };
   }
 
@@ -668,10 +896,11 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   bb.rpc.register(rpcContract, {
-    async init() {
+    async init(_input, context) {
+      const signal = context?.experimental_signal;
       const [snap, scopes, recentScopeKeys, values] = await Promise.all([
-        serialize(snapshot),
-        listScopes(),
+        serialize(() => snapshot(signal)),
+        listScopes(signal),
         readRecent(),
         settings.get(),
       ]);
@@ -687,12 +916,15 @@ export default async function plugin(bb: BbPluginApi) {
       };
     },
 
-    async context({ projectId, threadId }) {
+    async context({ projectId, threadId }, context) {
+      const signal = context?.experimental_signal;
       if (threadId !== null) {
         try {
-          const environmentId = await threadEnvironmentId(threadId);
+          const environmentId = await threadEnvironmentId(threadId, signal);
           const scope =
-            environmentId === null ? null : await environmentScope(environmentId);
+            environmentId === null
+              ? null
+              : await environmentScope(environmentId, signal);
           if (scope !== null) return { here: scope };
         } catch {
           // A thread we cannot read (deleted, another account's) is not an
@@ -701,7 +933,7 @@ export default async function plugin(bb: BbPluginApi) {
       }
       if (projectId === null) return { here: null };
       try {
-        const scopes = await listScopes();
+        const scopes = await listScopes(signal);
         return {
           here: scopes.find((entry) => entry.key === `project:${projectId}`) ?? null,
         };
@@ -710,12 +942,13 @@ export default async function plugin(bb: BbPluginApi) {
       }
     },
 
-    async openTab({ scopeKey, cols, rows }) {
+    async openTab({ scopeKey, cols, rows }, context) {
+      const signal = context?.experimental_signal;
       // The slow parts — resolving the scope and spawning the PTY — run
       // outside the mutation mutex. Held across a create they queued every
       // other handler (init from another window, closes, the read polls)
       // behind one slow host for up to the whole create timeout.
-      const scope = await requireScope(scopeKey);
+      const scope = await requireScope(scopeKey, signal);
       const opened = await createSession(scope, cols, rows);
       return serialize(async () => {
         const stored = await readStoredTabs();
@@ -723,14 +956,17 @@ export default async function plugin(bb: BbPluginApi) {
         await bb.storage.kv.set(TABS_KEY, stored);
         await bb.storage.kv.set(ACTIVE_TAB_KEY, opened.terminalId);
         await rememberRecent(opened.scopeKey);
-        await bumpRevision();
+        const revision = await bumpRevision();
         lastKnownTabs.set(opened.terminalId, opened);
         rememberStatus(opened.terminalId, opened.status, opened.exitCode);
-        return { snapshot: await snapshot(), opened };
+        const snap = await snapshot(signal);
+        publishTabs(revision);
+        return { snapshot: snap, opened };
       });
     },
 
-    async closeTab({ terminalId }) {
+    async closeTab({ terminalId }, context) {
+      const signal = context?.experimental_signal;
       // Best-effort, outside the mutex: waiting under it for a slow host to
       // confirm the close blocked every other handler for the full timeout.
       try {
@@ -756,17 +992,26 @@ export default async function plugin(bb: BbPluginApi) {
           else await bb.storage.kv.set(ACTIVE_TAB_KEY, next);
         }
         forgetTab(terminalId);
-        await bumpRevision();
-        return { snapshot: await snapshot() };
+        const revision = await bumpRevision();
+        const snap = await snapshot(signal);
+        publishTabs(revision);
+        return { snapshot: snap };
       });
     },
 
     async setActiveTab({ terminalId }) {
-      await bb.storage.kv.set(ACTIVE_TAB_KEY, terminalId);
-      return { ok: true };
+      return serialize(async () => {
+        const stored = await readStoredTabs();
+        if (!stored.some((entry) => entry.terminalId === terminalId)) {
+          return { ok: false };
+        }
+        await bb.storage.kv.set(ACTIVE_TAB_KEY, terminalId);
+        return { ok: true };
+      });
     },
 
-    async renameTab({ terminalId, title }) {
+    async renameTab({ terminalId, title }, context) {
+      const signal = context?.experimental_signal;
       // The rename round trip happens before taking the mutex; it touches no
       // plugin state, and a concurrent close simply makes it fail like a
       // dead session always could.
@@ -777,7 +1022,7 @@ export default async function plugin(bb: BbPluginApi) {
       // user named keeps that name: the shell's next prompt does not get to
       // overwrite it.
       if (entry === undefined || (entry.name ?? null) !== null) {
-        return serialize(async () => ({ snapshot: await snapshot() }));
+        return serialize(async () => ({ snapshot: await snapshot(signal) }));
       }
 
       // Null means "go back to the name the tab was opened with", which is
@@ -787,7 +1032,7 @@ export default async function plugin(bb: BbPluginApi) {
         known === undefined ? null : defaultTitle(known.label, known.hostName);
       const next = title ?? restored;
       if (next === null) {
-        return serialize(async () => ({ snapshot: await snapshot() }));
+        return serialize(async () => ({ snapshot: await snapshot(signal) }));
       }
 
       try {
@@ -799,45 +1044,66 @@ export default async function plugin(bb: BbPluginApi) {
       } catch {
         // A name is not worth failing a turn over; the next snapshot still
         // carries whatever the session actually holds.
-        return serialize(async () => ({ snapshot: await snapshot() }));
+        return serialize(async () => ({ snapshot: await snapshot(signal) }));
       }
       return serialize(async () => {
-        const known = lastKnownTabs.get(terminalId);
-        if (known !== undefined) {
+        const current = lastKnownTabs.get(terminalId);
+        if (current !== undefined) {
           lastKnownTabs.set(terminalId, {
-            ...known,
+            ...current,
             shellTitle: meaningfulShellTitle(next, {
-              label: known.label,
-              defaultTitle: defaultTitle(known.label, known.hostName),
-              cwd: known.cwd,
+              label: current.label,
+              defaultTitle: defaultTitle(current.label, current.hostName),
+              cwd: current.cwd,
             }),
           });
         }
-        await bumpRevision();
-        return { snapshot: await snapshot() };
+        const revision = await bumpRevision();
+        const snap = await snapshot(signal);
+        publishTabs(revision);
+        return { snapshot: snap };
       });
     },
 
-    async nameTab({ terminalId, name }) {
+    async nameTab({ terminalId, name }, context) {
+      const signal = context?.experimental_signal;
       const trimmed = name?.trim().replace(/\s+/g, " ").slice(0, TAB_NAME_MAX) ?? "";
       const next = trimmed === "" ? null : trimmed;
+      let previousName: string | null = null;
       const result = await serialize(async () => {
         const stored = await readStoredTabs();
         const index = stored.findIndex((entry) => entry.terminalId === terminalId);
         if (index === -1) throw new Error("That tab is no longer open.");
+        previousName = stored[index]!.name ?? null;
         stored[index] = { ...stored[index]!, name: next };
         await bb.storage.kv.set(TABS_KEY, stored);
-        await bumpRevision();
-        return { snapshot: await snapshot() };
+        if (next === null && previousName !== null) {
+          const cached = lastKnownTabs.get(terminalId);
+          if (cached !== undefined && cached.shellTitle === previousName) {
+            lastKnownTabs.set(terminalId, { ...cached, shellTitle: null });
+          }
+        }
+        const revision = await bumpRevision();
+        const ignoredTitles =
+          next === null && previousName !== null
+            ? new Map([[terminalId, previousName]])
+            : undefined;
+        const snap = await snapshot(signal, ignoredTitles);
+        publishTabs(revision);
+        return { snapshot: snap };
       });
       // bb's own terminal list shows the same name; cosmetic, so best-effort
       // and after the reply is settled.
       const known = lastKnownTabs.get(terminalId);
       if (known !== undefined) {
+        const fallbackTitle =
+          known.shellTitle !== null && known.shellTitle !== previousName
+            ? known.shellTitle
+            : defaultTitle(known.label, known.hostName);
         withTimeout(
           bb.sdk.terminals.rename({
             terminalId,
-            title: next ?? known.shellTitle ?? defaultTitle(known.label, known.hostName),
+            title: next ?? fallbackTitle,
           }),
           SDK_TIMEOUT_MS,
           "terminals.rename",
@@ -846,21 +1112,27 @@ export default async function plugin(bb: BbPluginApi) {
       return result;
     },
 
-    async moveTab({ terminalId, toIndex }) {
+    async moveTab({ terminalId, toIndex }, context) {
+      const signal = context?.experimental_signal;
       return serialize(async () => {
         const stored = await readStoredTabs();
         const from = stored.findIndex((entry) => entry.terminalId === terminalId);
-        if (from !== -1) {
+        const clamped = Math.min(toIndex, Math.max(stored.length - 1, 0));
+        if (from !== -1 && from !== clamped) {
           const [entry] = stored.splice(from, 1);
-          stored.splice(Math.min(toIndex, stored.length), 0, entry!);
+          stored.splice(clamped, 0, entry!);
           await bb.storage.kv.set(TABS_KEY, stored);
-          await bumpRevision();
+          const revision = await bumpRevision();
+          const snap = await snapshot(signal);
+          publishTabs(revision);
+          return { snapshot: snap };
         }
-        return { snapshot: await snapshot() };
+        return { snapshot: await snapshot(signal) };
       });
     },
 
-    async restartTab({ terminalId, cols, rows }) {
+    async restartTab({ terminalId, cols, rows }, context) {
+      const signal = context?.experimental_signal;
       // Close + create are the two slowest calls this plugin makes, so they
       // run between two short serialized sections instead of holding the
       // mutex for their combined timeouts.
@@ -869,7 +1141,7 @@ export default async function plugin(bb: BbPluginApi) {
       );
       if (found === undefined) throw new Error("That tab is no longer open.");
 
-      const scope = await requireScope(found.scopeKey);
+      const scope = await requireScope(found.scopeKey, signal);
       try {
         await withTimeout(
           bb.sdk.terminals.close({ terminalId, mode: "force" }),
@@ -880,8 +1152,10 @@ export default async function plugin(bb: BbPluginApi) {
         // Already dead — that is why we are restarting.
       }
 
-      const restarted = await createSession(scope, cols, rows);
-      return serialize(async () => {
+      const initialCustomName = found.name ?? null;
+      const restarted = await createSession(scope, cols, rows, initialCustomName);
+      let concurrentRename: string | null | undefined;
+      const response = await serialize(async () => {
         const stored = await readStoredTabs();
         const index = stored.findIndex(
           (entry) => entry.terminalId === terminalId,
@@ -899,6 +1173,10 @@ export default async function plugin(bb: BbPluginApi) {
           ).catch(() => {});
           throw new Error("That tab is no longer open.");
         }
+        const finalName = stored[index]!.name ?? null;
+        if (finalName !== initialCustomName) {
+          concurrentRename = finalName;
+        }
         // Replace in place so the tab keeps its position — and its name.
         stored[index] = { ...stored[index]!, terminalId: restarted.terminalId };
         await bb.storage.kv.set(TABS_KEY, stored);
@@ -907,27 +1185,48 @@ export default async function plugin(bb: BbPluginApi) {
           await bb.storage.kv.set(ACTIVE_TAB_KEY, restarted.terminalId);
         }
         forgetTab(terminalId);
-        lastKnownTabs.set(restarted.terminalId, {
+        const tabWithMeta: Tab = {
           ...restarted,
           label: stored[index]!.label ?? restarted.label,
           hostName: stored[index]!.hostName ?? restarted.hostName,
-        });
+          customName: finalName,
+        };
+        lastKnownTabs.set(restarted.terminalId, tabWithMeta);
         rememberStatus(restarted.terminalId, restarted.status, restarted.exitCode);
-        await bumpRevision();
-        return { snapshot: await snapshot(), restarted };
+        const revision = await bumpRevision();
+        const snap = await snapshot(signal);
+        publishTabs(revision);
+        return { snapshot: snap, restarted: tabWithMeta };
       });
-    },
-
-    async read({ terminalId, sinceSeq, replay }) {
-      try {
-        const output = await withTimeout(
-          bb.sdk.terminals.output({
-            terminalId,
-            sinceSeq,
-            ...(replay === true ? { tailBytes: REPLAY_TAIL_BYTES } : {}),
+      if (concurrentRename !== undefined) {
+        withTimeout(
+          bb.sdk.terminals.rename({
+            terminalId: restarted.terminalId,
+            title:
+              concurrentRename ??
+              defaultTitle(response.restarted.label, response.restarted.hostName),
           }),
           SDK_TIMEOUT_MS,
+          "terminals.rename",
+        ).catch(() => {});
+      }
+      return response;
+    },
+
+    async read({ terminalId, sinceSeq, replay }, context) {
+      const signal = context?.experimental_signal;
+      try {
+        const output = await withSdkSignal(
+          (reqSignal) =>
+            bb.sdk.terminals.output({
+              terminalId,
+              sinceSeq,
+              ...(replay === true ? { tailBytes: REPLAY_TAIL_BYTES } : {}),
+              signal: reqSignal,
+            }),
+          SDK_TIMEOUT_MS,
           "terminals.output",
+          signal,
         );
         if (output.chunks.length > 0) {
           // Bytes are flowing, so the shell is alive by definition.
@@ -938,13 +1237,14 @@ export default async function plugin(bb: BbPluginApi) {
         // ~3Hz — so the status round trip runs at most once per TTL rather
         // than doubling every poll against a possibly-remote host.
         const cached = statusCache.get(terminalId);
-        if (cached !== undefined && Date.now() - cached.at < STATUS_TTL_MS) {
+        if (cached !== undefined) {
           return { ...output, status: cached.status, exitCode: cached.exitCode };
         }
-        const session = await withTimeout(
-          bb.sdk.terminals.get({ terminalId }),
+        const session = await withSdkSignal(
+          (reqSignal) => bb.sdk.terminals.get({ terminalId, signal: reqSignal }),
           SDK_TIMEOUT_MS,
           "terminals.get",
+          signal,
         );
         rememberStatus(terminalId, session.status, session.exitCode);
         if (!isLiveStatus(session.status)) {
@@ -957,9 +1257,13 @@ export default async function plugin(bb: BbPluginApi) {
           exitCode: session.exitCode,
         };
       } catch (error) {
-        if (error instanceof SdkTimeoutError) {
-          // Slow host, not a dead session. Report no progress; the client
-          // polls again rather than treating the tab as gone.
+        if (
+          error instanceof SdkTimeoutError ||
+          signal?.aborted ||
+          isAbortLikeError(error)
+        ) {
+          // Slow host or disconnected caller, not a dead session. Report no
+          // progress without poisoning statusCache or invalidating verification.
           return {
             chunks: [],
             nextSeq: sinceSeq,

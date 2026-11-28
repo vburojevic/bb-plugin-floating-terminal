@@ -4,6 +4,7 @@
 // tab switches; inactive tabs are display:none and poll slowly (or not at all
 // while the window is hidden), so a tab you are not looking at costs little.
 import { useEffect, useRef } from "react";
+import type { ITheme } from "@xterm/xterm";
 import type { PluginRpcClient } from "@get-bb/plugin-sdk/app";
 import { TerminalPump, type PumpMode } from "@/lib/pump";
 import type { TabStatus } from "@/lib/tabs";
@@ -19,8 +20,10 @@ export interface TerminalViewProps {
    */
   mode: PumpMode;
   fontSize: number;
-  /** Bumped when the host theme changes; pumps re-derive their palette. */
-  themeVersion: number;
+  /** Shared xterm palette resolved once by the parent window. */
+  theme: ITheme | null;
+  /** Skip focusing xterm on activation while an overlay or tablist navigation owns focus. */
+  suppressAutoFocus?: boolean;
   /** Bumped on window drag/resize commits; the visible pump refits. */
   fitVersion: number;
   onStatus: (terminalId: string, status: TabStatus, detail: string | null) => void;
@@ -53,7 +56,8 @@ export function TerminalView({
   terminalId,
   mode,
   fontSize,
-  themeVersion,
+  theme,
+  suppressAutoFocus = false,
   fitVersion,
   onPumpReady,
   onPumpGone,
@@ -61,6 +65,8 @@ export function TerminalView({
 }: TerminalViewProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const pumpRef = useRef<TerminalPump | null>(null);
+  const suppressAutoFocusRef = useRef(suppressAutoFocus);
+  suppressAutoFocusRef.current = suppressAutoFocus;
 
   // Callbacks live in a ref so the pump effect depends only on terminalId and
   // never tears down a live terminal because a parent re-rendered.
@@ -77,6 +83,8 @@ export function TerminalView({
       rpc,
       terminalId,
       fontSize,
+      initialMode: mode,
+      theme: theme ?? undefined,
       onStatus: (status, detail) => h().onStatus(terminalId, status, detail),
       onTitle: (title) => h().onTitle(terminalId, title),
       onCtrlArmed: (armed) => h().onCtrlArmed(armed),
@@ -108,13 +116,15 @@ export function TerminalView({
       pumpRef.current = null;
       pump.dispose();
     };
-    // rpc and fontSize are stable at mount; later font changes apply below.
+    // rpc, initial mode/theme, and fontSize are read at mount; updates apply below.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [terminalId]);
 
   useEffect(() => {
     pumpRef.current?.setMode(mode);
-    if (mode === "active") pumpRef.current?.focus();
+    if (mode === "active" && !suppressAutoFocusRef.current) {
+      pumpRef.current?.focus();
+    }
   }, [mode]);
 
   useEffect(() => {
@@ -122,8 +132,8 @@ export function TerminalView({
   }, [fontSize]);
 
   useEffect(() => {
-    pumpRef.current?.refreshTheme();
-  }, [themeVersion]);
+    if (theme !== null) pumpRef.current?.refreshTheme(theme);
+  }, [theme]);
 
   useEffect(() => {
     if (mode === "active") pumpRef.current?.fit();
@@ -132,6 +142,10 @@ export function TerminalView({
   return (
     <div
       ref={containerRef}
+      role="tabpanel"
+      id={`bb-ft-panel-${terminalId}`}
+      aria-labelledby={`bb-ft-tab-${terminalId}`}
+      aria-hidden={mode !== "active"}
       className={cn("size-full", mode === "active" ? "block" : "hidden")}
     />
   );

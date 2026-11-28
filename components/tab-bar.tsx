@@ -47,7 +47,7 @@ export interface TabBarProps {
   newMenuOpen: boolean;
   onNewMenuOpenChange: (open: boolean) => void;
   renamingId: string | null;
-  onSelect: (terminalId: string) => void;
+  onSelect: (terminalId: string, options?: { focusTerminal?: boolean }) => void;
   onClose: (terminalId: string) => void;
   onNewTab: (scopeKey: string) => void;
   onStartRename: (terminalId: string) => void;
@@ -189,6 +189,7 @@ function TabItem({
   onStartRename,
   onRename,
   onCancelRename,
+  onNavigate,
   onPointerDown,
 }: {
   tab: TabState;
@@ -201,6 +202,7 @@ function TabItem({
   onStartRename: () => void;
   onRename: (name: string | null) => void;
   onCancelRename: () => void;
+  onNavigate: (target: "prev" | "next" | "first" | "last") => void;
   onPointerDown: (event: ReactPointerEvent<HTMLDivElement>) => void;
 }) {
   const mark = indicator(tab);
@@ -210,12 +212,26 @@ function TabItem({
   const icon: IconName = scopeIcon(kind);
 
   function handleKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    // Nested controls (such as the Close button) own Enter/Space activation.
+    if (event.target !== event.currentTarget) return;
     if (event.key === "Enter" || event.key === " ") {
       event.preventDefault();
       onSelect();
     } else if (event.key === "F2") {
       event.preventDefault();
       onStartRename();
+    } else if (event.key === "ArrowLeft") {
+      event.preventDefault();
+      onNavigate("prev");
+    } else if (event.key === "ArrowRight") {
+      event.preventDefault();
+      onNavigate("next");
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      onNavigate("first");
+    } else if (event.key === "End") {
+      event.preventDefault();
+      onNavigate("last");
     }
   }
 
@@ -224,7 +240,9 @@ function TabItem({
       <TooltipTrigger asChild>
         <div
           role="tab"
-          tabIndex={0}
+          id={`bb-ft-tab-${tab.terminalId}`}
+          aria-controls={`bb-ft-panel-${tab.terminalId}`}
+          tabIndex={active ? 0 : -1}
           aria-selected={active}
           // Explicit, or the name is computed from contents and the nested
           // close button folds in: "Home Close Home".
@@ -271,6 +289,7 @@ function TabItem({
             )}
             <button
               type="button"
+              tabIndex={active ? 0 : -1}
               aria-label={`Close ${name}`}
               data-has-mark={mark === null ? undefined : ""}
               onPointerDown={(event) => event.stopPropagation()}
@@ -431,6 +450,29 @@ export function TabBar({
     setDragState(null);
   }
 
+  function navigateTab(
+    currentId: string,
+    target: "prev" | "next" | "first" | "last",
+  ) {
+    if (tabs.length < 2) return;
+    const index = tabs.findIndex((entry) => entry.terminalId === currentId);
+    if (index === -1) return;
+    const nextIndex =
+      target === "first"
+        ? 0
+        : target === "last"
+          ? tabs.length - 1
+          : (index + (target === "next" ? 1 : -1) + tabs.length) % tabs.length;
+    const next = tabs[nextIndex];
+    if (next === undefined) return;
+    onSelect(next.terminalId, { focusTerminal: false });
+    window.requestAnimationFrame(() => {
+      listRef.current
+        ?.querySelector<HTMLElement>(`[data-tab-id="${CSS.escape(next.terminalId)}"]`)
+        ?.focus();
+    });
+  }
+
   return (
     <div
       data-bb-ft-tabbar=""
@@ -478,6 +520,7 @@ export function TabBar({
               onStartRename={() => onStartRename(tab.terminalId)}
               onRename={(name) => onRename(tab.terminalId, name)}
               onCancelRename={onCancelRename}
+              onNavigate={(target) => navigateTab(tab.terminalId, target)}
               onPointerDown={(event) => onTabPointerDown(event, tab.terminalId)}
             />
           ))}

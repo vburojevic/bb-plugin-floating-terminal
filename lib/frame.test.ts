@@ -10,6 +10,7 @@ import {
   clampFrame,
   defaultFrame,
   loadFrame,
+  resetFrame,
   resizeFrame,
   saveFrame,
   snapFrame,
@@ -18,6 +19,7 @@ import {
 interface FakeStorage {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
+  removeItem(key: string): void;
 }
 
 const original = (globalThis as { window?: unknown }).window;
@@ -31,6 +33,9 @@ function stubWindow(
     getItem: (key) => store.get(key) ?? null,
     setItem: (key, value) => {
       store.set(key, value);
+    },
+    removeItem: (key) => {
+      store.delete(key);
     },
   };
   (globalThis as { window?: unknown }).window = {
@@ -143,6 +148,16 @@ describe("loadFrame", () => {
       ["bb-plugin-floating-terminal:frame:v5", '{"x":"nope"}'],
     ]);
     stubWindow(1440, 900, store);
+    expect(loadFrame()).toEqual(defaultFrame());
+  });
+
+  it("resets saved geometry and returns the default frame", () => {
+    const store = new Map<string, string>();
+    stubWindow(1440, 900, store);
+    saveFrame({ x: 300, y: 120, width: 500, height: 300 });
+    expect(store.size).toBe(1);
+    expect(resetFrame()).toEqual(defaultFrame());
+    expect(store.size).toBe(0);
     expect(loadFrame()).toEqual(defaultFrame());
   });
 });
