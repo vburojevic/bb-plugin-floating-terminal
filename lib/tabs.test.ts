@@ -165,6 +165,16 @@ describe("tabsReducer — snapshot ordering", () => {
     const before = synced(emptyTabs, 4, ["a"]);
     expect(synced(before, 4, ["a", "b"])).toBe(before);
   });
+
+  it("still focuses focusId when a realtime sync already applied the same revision (C3)", () => {
+    const before = synced(emptyTabs, 1, ["a"], "a");
+    // Realtime broadcast triggers init/sync ahead of openTab's HTTP response.
+    const afterRealtime = synced(before, 2, ["a", "b"]);
+    expect(afterRealtime.activeId).toBe("a");
+    // openTab's HTTP response arrives at the same revision with focusId: "b".
+    const afterOpen = synced(afterRealtime, 2, ["a", "b"], "b");
+    expect(afterOpen.activeId).toBe("b");
+  });
 });
 
 describe("shell titles", () => {

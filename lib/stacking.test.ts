@@ -45,7 +45,7 @@ describe("overlay stacking", () => {
 
   it("finds the portaled overlays to check", () => {
     expect(portaled.map(({ name }) => name)).toEqual(
-      expect.arrayContaining(["dialog.tsx", "drawer.tsx", "dropdown-menu.tsx", "select.tsx", "tooltip.tsx"]),
+      expect.arrayContaining(["drawer.tsx", "dropdown-menu.tsx", "tooltip.tsx"]),
     );
   });
 

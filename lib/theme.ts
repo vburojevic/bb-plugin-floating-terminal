@@ -5,12 +5,20 @@
 // sRGB hex. That also means custom and plugin-contributed palettes work without
 // this file knowing anything about them.
 import type { ITheme } from "@xterm/xterm";
+import { SYMBOL_FAMILY } from "./symbol-font";
 
 let probeCanvas: CanvasRenderingContext2D | null = null;
+/** Bounded cache of resolved CSS color strings -> sRGB hex to avoid canvas readbacks. */
+const hexCache = new Map<string, string>();
+const HEX_CACHE_MAX = 256;
 
 function toHex(cssColor: string, fallback: string): string {
-  if (cssColor.trim() === "") return fallback;
+  const trimmed = cssColor.trim();
+  if (trimmed === "") return fallback;
+  const cached = hexCache.get(trimmed);
+  if (cached !== undefined) return cached;
   if (probeCanvas === null) {
+    if (typeof document === "undefined") return fallback;
     const canvas = document.createElement("canvas");
     canvas.width = 1;
     canvas.height = 1;
@@ -20,15 +28,18 @@ function toHex(cssColor: string, fallback: string): string {
   try {
     probeCanvas.clearRect(0, 0, 1, 1);
     probeCanvas.fillStyle = "#000000";
-    probeCanvas.fillStyle = cssColor;
+    probeCanvas.fillStyle = trimmed;
     // An unparseable value leaves fillStyle at the previous colour, so a token
     // we cannot read falls back rather than silently painting black.
-    if (probeCanvas.fillStyle === "#000000" && cssColor !== "#000000") {
+    if (probeCanvas.fillStyle === "#000000" && trimmed !== "#000000") {
       return fallback;
     }
     probeCanvas.fillRect(0, 0, 1, 1);
     const [r, g, b] = probeCanvas.getImageData(0, 0, 1, 1).data;
-    return `#${[r, g, b].map((v) => v.toString(16).padStart(2, "0")).join("")}`;
+    const hex = `#${[r, g, b].map((v) => v.toString(16).padStart(2, "0")).join("")}`;
+    if (hexCache.size >= HEX_CACHE_MAX) hexCache.clear();
+    hexCache.set(trimmed, hex);
+    return hex;
   } catch {
     return fallback;
   }
@@ -110,12 +121,11 @@ const LIGHT_ANSI: AnsiPalette = {
 };
 
 /**
- * Read a CSS custom property as it resolves *inside the window*, so plugin and
- * per-surface overrides are honoured rather than only `:root`.
+ * Read a CSS custom property from a single computed-style snapshot, so
+ * resolving a full 23-token theme makes one getComputedStyle call instead of 23.
  */
-function token(scope: HTMLElement, name: string, fallback: string): string {
-  const raw = getComputedStyle(scope).getPropertyValue(name);
-  return toHex(raw.trim(), fallback);
+function token(styles: CSSStyleDeclaration, name: string, fallback: string): string {
+  return toHex(styles.getPropertyValue(name), fallback);
 }
 
 export interface ResolvedTheme {
@@ -124,37 +134,55 @@ export interface ResolvedTheme {
 }
 
 /** `--ansi-0` … `--ansi-15`, each falling back to this mode's tuned pair. */
-function resolveAnsi(scope: HTMLElement, fallback: AnsiPalette): AnsiPalette {
+function resolveAnsi(
+  styles: CSSStyleDeclaration,
+  fallback: AnsiPalette,
+): AnsiPalette {
   const palette = {} as AnsiPalette;
   ANSI_TOKEN_NAMES.forEach((name, index) => {
-    palette[name] = token(scope, `--ansi-${index}`, fallback[name]);
+    palette[name] = token(styles, `--ansi-${index}`, fallback[name]);
   });
   return palette;
 }
 
 export function resolveTerminalTheme(scope: HTMLElement): ResolvedTheme {
-  const background = token(scope, "--card", "#16181d");
-  const foreground = token(scope, "--card-foreground", "#e6e9ef");
+  const styles = getComputedStyle(scope);
+  const background = token(styles, "--card", "#16181d");
+  const foreground = token(styles, "--card-foreground", "#e6e9ef");
   const isDark = luminance(background) < 0.5;
-  const ansi = resolveAnsi(scope, isDark ? DARK_ANSI : LIGHT_ANSI);
+  const ansi = resolveAnsi(styles, isDark ? DARK_ANSI : LIGHT_ANSI);
+  const primary = token(styles, "--primary", foreground);
+  const selectionPrimary = token(styles, "--primary", "#5b8cff");
+  const muted = token(styles, "--muted-foreground", "#7a828e");
 
   return {
     isDark,
     xterm: {
       background,
       foreground,
-      cursor: token(scope, "--primary", foreground),
+      cursor: primary,
       cursorAccent: background,
       // 45% alpha keeps the glyphs readable through the selection in both modes.
-      selectionBackground: `${token(scope, "--primary", "#5b8cff")}73`,
+      selectionBackground: `${selectionPrimary}73`,
       // xterm 6's visible scrollbar is a VS Code slider painted from these,
       // not from CSS — without them it ships VS Code grey into a bb window.
-      scrollbarSliderBackground: `${token(scope, "--muted-foreground", "#7a828e")}4d`,
-      scrollbarSliderHoverBackground: `${token(scope, "--muted-foreground", "#7a828e")}80`,
-      scrollbarSliderActiveBackground: `${token(scope, "--muted-foreground", "#7a828e")}a6`,
+      scrollbarSliderBackground: `${muted}4d`,
+      scrollbarSliderHoverBackground: `${muted}80`,
+      scrollbarSliderActiveBackground: `${muted}a6`,
       ...ansi,
     },
   };
+}
+
+/** Shallow value equality so unchanged <html> style mutations skip repainting tabs. */
+export function themesEqual(a: ITheme | null, b: ITheme): boolean {
+  if (a === null) return false;
+  const keys = Object.keys(b) as (keyof ITheme)[];
+  if (Object.keys(a).length !== keys.length) return false;
+  for (const key of keys) {
+    if (a[key] !== b[key]) return false;
+  }
+  return true;
 }
 
 /**
@@ -163,25 +191,17 @@ export function resolveTerminalTheme(scope: HTMLElement): ResolvedTheme {
  * as tofu. These names only match if the fonts are installed; when they are not,
  * the host's `--font-mono` still gets its turn before the generic fallbacks.
  */
-const NERD_FONTS =
+export const NERD_FONTS =
   '"JetBrainsMono Nerd Font Mono", "MesloLGS NF", "Symbols Nerd Font Mono"';
 const GENERIC_MONO =
   'ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace';
-/**
- * Last resort, and deliberately last: the bundled symbol font in
- * fonts/nerd-symbols.css. Fallback is resolved per character, so an installed
- * Nerd Font above still supplies its own glyphs and this only draws the
- * codepoints nothing else can — which on a device where no Nerd Font can be
- * installed is every icon a shell prints.
- */
-const BUNDLED_SYMBOLS = '"BB FT Nerd Symbols"';
 
 export function resolveMonoFont(scope: HTMLElement): string {
   const declared = getComputedStyle(scope).getPropertyValue("--font-mono").trim();
   // xterm applies this as a literal font-family, so an unresolved var() would
   // invalidate the whole declaration rather than falling through the list.
   const host = declared === "" || declared.includes("var(") ? null : declared;
-  return [NERD_FONTS, host, GENERIC_MONO, BUNDLED_SYMBOLS]
+  return [NERD_FONTS, host, GENERIC_MONO, SYMBOL_FAMILY]
     .filter((part) => part !== null)
     .join(", ");
 }

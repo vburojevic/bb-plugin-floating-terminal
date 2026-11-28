@@ -32,6 +32,7 @@ export const SHIFT = IS_APPLE ? "⇧" : "Shift+";
 export interface WindowMenuProps {
   hasTab: boolean;
   onRename: () => void;
+  onDuplicate: () => void;
   onRestart: () => void;
   onClear: () => void;
   onFind: () => void;
@@ -47,6 +48,7 @@ export interface WindowMenuProps {
     maximized: boolean;
     onToggleMaximize: () => void;
     onSnap: (target: SnapTarget) => void;
+    onReset: () => void;
   } | null;
   onShortcuts: () => void;
   /** The menu closed; the window decides where focus goes next. */
@@ -106,6 +108,7 @@ function StepButton({
 export function WindowMenu({
   hasTab,
   onRename,
+  onDuplicate,
   onRestart,
   onClear,
   onFind,
@@ -143,9 +146,16 @@ export function WindowMenu({
         </DropdownMenuTrigger>
         <TooltipContent className="bb-ft-tooltip">More actions</TooltipContent>
       </Tooltip>
-      <DropdownMenuContent align="end" className="w-60" mobileTitle="Terminal actions">
+      <DropdownMenuContent
+        align="end"
+        className="w-60 [@media(pointer:coarse)]:w-72"
+        mobileTitle="Terminal actions"
+      >
         <Item icon="Edit" disabled={!hasTab} onSelect={onRename} shortcut="F2">
           Rename tab
+        </Item>
+        <Item icon="Plus" disabled={!hasTab} onSelect={onDuplicate}>
+          Duplicate tab
         </Item>
         <Item icon="ArrowReloadHorizontal" disabled={!hasTab} onSelect={onRestart}>
           Restart shell
@@ -228,6 +238,14 @@ export function WindowMenu({
               onClick={() => {
                 setOpen(false);
                 layout.onToggleMaximize();
+              }}
+            />
+            <StepButton
+              label="Reset position"
+              icon="RotateCcw"
+              onClick={() => {
+                setOpen(false);
+                layout.onReset();
               }}
             />
           </div>

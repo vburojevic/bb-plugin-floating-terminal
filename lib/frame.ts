@@ -102,6 +102,16 @@ export function saveFrame(frame: Frame): void {
   }
 }
 
+/** Forget saved desktop geometry and return the corner default for this viewport. */
+export function resetFrame(viewport: Viewport = currentViewport()): Frame {
+  try {
+    window.localStorage.removeItem(STORAGE_KEY);
+  } catch {
+    // Ignore storage failures.
+  }
+  return defaultFrame(viewport);
+}
+
 export type Edge = "n" | "s" | "e" | "w" | "ne" | "nw" | "se" | "sw";
 
 export const RESIZE_EDGES: readonly Edge[] = [

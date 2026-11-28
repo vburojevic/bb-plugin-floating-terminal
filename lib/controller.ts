@@ -25,10 +25,16 @@ export type WindowCommand =
   | { kind: "paste"; text: string; context: HostContext }
   | { kind: "restart" }
   | { kind: "clear" }
-  | { kind: "find" };
+  | { kind: "find" }
+  | { kind: "close" }
+  | { kind: "duplicate" }
+  | { kind: "rename" }
+  | { kind: "next-tab" }
+  | { kind: "prev-tab" };
 
 let open = false;
 const listeners = new Set<Listener>();
+const remoteTabListeners = new Set<(revision: number | null) => void>();
 
 let handler: ((command: WindowCommand) => void) | null = null;
 /**
@@ -83,8 +89,18 @@ export const windowController = {
 
   /** Cheap, synchronous state for palette `isAvailable` checks. */
   hasTabs: (): boolean => tabCount > 0,
+  hasMultipleTabs: (): boolean => tabCount > 1,
   setTabCount(count: number): void {
     tabCount = count;
+  },
+
+  /** Notify open windows that another client (or reconnect) may have newer tab state. */
+  notifyRemoteTabs(revision: number | null): void {
+    for (const listener of remoteTabListeners) listener(revision);
+  },
+  subscribeRemoteTabs(listener: (revision: number | null) => void): () => void {
+    remoteTabListeners.add(listener);
+    return () => remoteTabListeners.delete(listener);
   },
 };
 

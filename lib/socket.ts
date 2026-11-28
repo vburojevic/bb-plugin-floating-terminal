@@ -12,16 +12,11 @@
 // when the socket is not on offer at all, belong to the pump; this only speaks
 // the wire protocol and reports what happened.
 //
-// Only the parts of the protocol every bb since 0.36 speaks are used (the
-// plugin itself now needs bb 0.49, for the @get-bb/plugin-sdk runtime):
-//   - `sinceSeq` and `attached.replayStartSeq` arrived in 0.36. A 0.35 server
-//     attaches without `replayStartSeq`, which is reported as null and makes
-//     the pump poll instead.
-//   - Output acks (`outputAcks=1`, `{type:"ack"}`) arrived in 0.46, and an
-//     older server answers an unknown message by closing the socket — so this
-//     never asks for them. Output is then paced the way it was for every bb
-//     client before 0.46: a client that falls far behind is dropped by the
-//     server, and the pump reconnects and resumes from where it was.
+// The plugin requires bb >= 0.49 (`package.json`), so both resumable attach
+// (`sinceSeq` / `replayStartSeq`, since 0.36) and ack-based backpressure
+// (`outputAcks=1` / `{ type: "ack", nextSeq }`, since 0.46) are available.
+// Output acks let bb pace heavy terminal bursts instead of dropping a slow
+// client and forcing a reconnect and ring-buffer reset.
 
 /** WebSocket.OPEN, without depending on the global existing (tests, SSR). */
 const OPEN = 1;
@@ -73,7 +68,7 @@ export interface TerminalSocketOptions {
   now?: () => number;
 }
 
-/** Same-origin socket URL for a session, resuming after `sinceSeq`. */
+/** Same-origin socket URL for a session, resuming after `sinceSeq` with output acks. */
 export function terminalSocketUrl(
   location: { protocol: string; host: string },
   terminalId: string,
@@ -81,7 +76,7 @@ export function terminalSocketUrl(
 ): string {
   const scheme = location.protocol === "https:" ? "wss:" : "ws:";
   const id = encodeURIComponent(terminalId);
-  return `${scheme}//${location.host}/ws/terminals/${id}?sinceSeq=${sinceSeq}`;
+  return `${scheme}//${location.host}/ws/terminals/${id}?sinceSeq=${sinceSeq}&outputAcks=1`;
 }
 
 export interface AttachPlan {
@@ -162,6 +157,11 @@ export class TerminalSocket {
 
   sendResize(cols: number, rows: number): boolean {
     return this.send({ type: "resize", cols, rows });
+  }
+
+  /** Acknowledge output parsed up to `nextSeq` for server-side flow control. */
+  sendAck(nextSeq: number): boolean {
+    return this.send({ type: "ack", nextSeq });
   }
 
   /** Close without reporting it: the owner chose this. */

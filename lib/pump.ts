@@ -23,7 +23,7 @@ import { SearchAddon } from "@xterm/addon-search";
 import { Unicode11Addon } from "@xterm/addon-unicode11";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { WebglAddon } from "@xterm/addon-webgl";
-import { Terminal } from "@xterm/xterm";
+import { Terminal, type ITheme } from "@xterm/xterm";
 import type { PluginRpcClient } from "@get-bb/plugin-sdk/app";
 import type { rpcContract } from "../server";
 import type { TabStatus } from "./tabs";
@@ -35,8 +35,9 @@ import {
 import { planAttach, TerminalSocket, terminalSocketUrl } from "./socket";
 import { arrowSequence, controlCode, isTabCycleKey, windowChord } from "./keys";
 import { forwardLateImeInput } from "./late-ime-input";
-import { consumeScrollPixels } from "./scroll";
-import { resolveMonoFont, resolveTerminalTheme } from "./theme";
+import { warmSymbolFont } from "./symbol-font";
+import { NERD_FONTS, resolveMonoFont, resolveTerminalTheme } from "./theme";
+import { TouchScrollController } from "./touch-scroll";
 
 type Rpc = PluginRpcClient<typeof rpcContract>;
 
@@ -75,20 +76,11 @@ const SOCKET_STABLE_MS = 5000;
 const SCROLLBACK_LINES = 10_000;
 /** Matches bb's terminal, whose wide-glyph widths come from Unicode 11. */
 const UNICODE_VERSION = "11";
-/** The bundled fallback in fonts/nerd-symbols.css. */
-const SYMBOL_FAMILY = '"BB FT Nerd Symbols"';
-/** A Private Use Area sample, so unicode-range actually matches when loading. */
-const SYMBOL_SAMPLE = "\ue0a0";
-/** Under this a drag is a tap, not a scroll. */
-const TOUCH_SLOP_PX = 3;
-/** Per-frame decay of a fling. 0.94 glides for about half a second. */
-const FLING_DECAY = 0.94;
-/** Give up on the fling once it is barely moving. */
-const FLING_MIN_PX = 0.35;
-/** A fling any faster than this is almost certainly a flick, not a drag. */
-const FLING_MAX_PX_PER_FRAME = 90;
 /** Fallback row height, for the tick before the renderer has measured one. */
 const FALLBACK_CELL_PX = 17;
+/** Batch socket output acks to pace bursts without sending an ack per keystroke. */
+const ACK_BATCH_CHUNKS = 8;
+const ACK_FLUSH_MS = 25;
 
 export type PumpMode = "active" | "background" | "paused";
 
@@ -110,6 +102,16 @@ function webgl2Available(): boolean {
   return webgl2;
 }
 
+function readAddonWebglContext(addon: WebglAddon | null): WebGL2RenderingContext | null {
+  if (addon === null) return null;
+  const renderer = (addon as unknown as { _renderer?: { _gl?: unknown } })._renderer;
+  const gl = renderer?._gl;
+  if (gl !== null && typeof gl === "object" && "getExtension" in gl) {
+    return gl as WebGL2RenderingContext;
+  }
+  return null;
+}
+
 export interface FindOptions {
   caseSensitive?: boolean;
   regex?: boolean;
@@ -120,6 +122,10 @@ export interface PumpOptions {
   rpc: Rpc;
   terminalId: string;
   fontSize: number;
+  /** Initial visibility mode; WebGL2 attaches eagerly only for an active tab. */
+  initialMode?: PumpMode;
+  /** Pre-resolved xterm palette shared from the parent window, avoiding per-tab reads. */
+  theme?: ITheme;
   onStatus: (status: TabStatus, detail: string | null) => void;
   /** Fired when the user presses Enter at a dead shell prompt. */
   onRequestRestart: () => void;
@@ -183,12 +189,22 @@ export class TerminalPump {
   private started = false;
   private disposed = false;
   private resizeObserver: ResizeObserver | null = null;
+  private resizeFrame: number | null = null;
   /** iOS IME candidates xterm drops; see late-ime-input.ts. */
   private lateImeInput: { dispose: () => void } | null = null;
-  /** No socket to be had: no WebSocket here, or a bb (0.35) that cannot resume one. */
+  private touchScroll: TouchScrollController | null = null;
+  /** Active-tab-only WebGL2 renderer so total GPU contexts never exceed 1. */
+  private webglAddon: WebglAddon | null = null;
+  private webglContextLoss: { dispose: () => void } | null = null;
+  private webglBroken = false;
+  /** No socket to be had when WebSocket is absent in the runtime. */
   private socketUnsupported = typeof WebSocket === "undefined";
   private transport: Transport = this.socketUnsupported ? "poll" : "socket";
   private socket: TerminalSocket | null = null;
+  /** Coalesced flow-control acks sent once xterm finishes parsing socket output. */
+  private pendingAckSeq: number | null = null;
+  private unackedChunks = 0;
+  private ackTimer: number | null = null;
   /** Connections in a row that closed before attaching; see SOCKET_MAX_FAILURES. */
   private socketFailures = 0;
   private reconnectAttempt = 0;
@@ -217,17 +233,6 @@ export class TerminalPump {
   private replayWrites = 0;
   /** Ctrl held by the on-screen bar, consumed by the next character typed. */
   private ctrlArmed = false;
-  /** In-flight touch drag; see installTouchScroll. */
-  private touch = {
-    active: false,
-    id: -1,
-    lastY: 0,
-    /** Sub-line finger travel carried to the next move, so slow drags still move. */
-    residual: 0,
-    velocity: 0,
-    movedPx: 0,
-  };
-  private flingFrame: number | null = null;
   /**
    * Nullable, because 0.16 is the last stable search addon and xterm 6 has no
    * contract with it — if it ever throws at load, the terminal keeps working
@@ -239,12 +244,12 @@ export class TerminalPump {
 
   constructor(options: PumpOptions) {
     this.options = options;
-    const theme = resolveTerminalTheme(options.container);
+    const xtermTheme = options.theme ?? resolveTerminalTheme(options.container).xterm;
 
     this.terminal = new Terminal({
       fontSize: options.fontSize,
       fontFamily: resolveMonoFont(options.container),
-      theme: theme.xterm,
+      theme: xtermTheme,
       cursorBlink: true,
       convertEol: true,
       scrollback: SCROLLBACK_LINES,
@@ -265,10 +270,6 @@ export class TerminalPump {
         window.open(uri, "_blank", "noopener,noreferrer");
       }),
     );
-    // Register WebGL *before* open(): the DOM renderer measures every newly
-    // encountered glyph with synchronous layout reads, and once it exists that
-    // cost is already paid. A machine without a working WebGL context falls
-    // back to it silently.
     try {
       this.searchAddon = new SearchAddon();
       this.terminal.loadAddon(this.searchAddon);
@@ -282,13 +283,27 @@ export class TerminalPump {
     } catch {
       this.searchAddon = null;
     }
-    this.loadWebglRenderer();
     this.terminal.open(options.container);
+    // Attach WebGL after open() so WebglAddon.activate() runs synchronously
+    // inside attachWebgl()'s try/catch instead of deferring onto onWillOpen.
+    if (options.initialMode === "active") {
+      this.attachWebgl();
+    }
     // Right after open(), so its listeners and timer run after xterm's own.
     this.lateImeInput = forwardLateImeInput(this.terminal);
     this.observeContainer();
-    this.warmSymbolFont();
-    this.installTouchScroll();
+    warmSymbolFont({
+      nerdFontStack: NERD_FONTS,
+      fontSize: this.terminal.options.fontSize ?? 13,
+      onReady: () => {
+        if (!this.disposed) this.terminal.clearTextureAtlas();
+      },
+    });
+    this.touchScroll = new TouchScrollController({
+      container: options.container,
+      getCellHeight: () => this.cellHeight(),
+      onScrollLines: (lines) => this.scrollByLines(lines),
+    });
 
     // Both fire on the renderer's schedule: onScroll when the viewport moves,
     // onWriteParsed when new output lands (which moves the bottom out from
@@ -392,39 +407,16 @@ export class TerminalPump {
    */
   private observeContainer(): void {
     if (typeof ResizeObserver === "undefined") return;
-    let frame: number | null = null;
     this.resizeObserver = new ResizeObserver(() => {
       // rAF-coalesced: fit() writes back into the observed box, and calling it
       // synchronously inside the callback is what trips "loop limit exceeded".
-      if (frame !== null || this.disposed) return;
-      frame = window.requestAnimationFrame(() => {
-        frame = null;
+      if (this.resizeFrame !== null || this.disposed) return;
+      this.resizeFrame = window.requestAnimationFrame(() => {
+        this.resizeFrame = null;
         if (!this.disposed) this.fit();
       });
     });
     this.resizeObserver.observe(this.options.container);
-  }
-
-  /**
-   * Touch scrolling, which xterm does not have.
-   *
-   * xterm 6 replaced the old overflow-scrolled viewport with VS Code's
-   * SmoothScrollableElement, and that widget only listens for wheel events —
-   * VS Code wires touch into its lists separately, and none of that came
-   * across. So on a touch screen the scrollback is simply unreachable: the
-   * scrollbar renders, and dragging does nothing at all.
-   *
-   * Rather than synthesise wheel events — the widget reads the legacy
-   * `wheelDeltaY` before `deltaY`, so a constructed event is at the mercy of
-   * whatever the browser fills in — this drives xterm's public scrollLines.
-   */
-  private installTouchScroll(): void {
-    const el = this.options.container;
-    const options = { passive: false } as const;
-    el.addEventListener("touchstart", this.onTouchStart, options);
-    el.addEventListener("touchmove", this.onTouchMove, options);
-    el.addEventListener("touchend", this.onTouchEnd, options);
-    el.addEventListener("touchcancel", this.onTouchEnd, options);
   }
 
   private reportScrollState(): void {
@@ -483,7 +475,7 @@ export class TerminalPump {
 
   /**
    * Everything in the scrollback as plain text: wrapped rows rejoined, trailing
-   * blank rows dropped. What "Copy all output" and "Send to agent" use.
+   * blank rows dropped. Used by "Copy all output".
    */
   allText(): string {
     const buffer = this.terminal.buffer.active;
@@ -497,6 +489,36 @@ export class TerminalPump {
     }
     while (lines.length > 0 && lines[lines.length - 1]!.trim() === "") lines.pop();
     return lines.join("\n");
+  }
+
+  /**
+   * Last `maxLines` logical lines of scrollback (wrapped rows rejoined, trailing
+   * blank lines skipped) in O(maxLines) time instead of scanning 10,000 rows.
+   */
+  tailText(maxLines: number): string {
+    if (maxLines <= 0) return "";
+    const buffer = this.terminal.buffer.active;
+    let row = buffer.length - 1;
+    // Skip trailing blank logical lines without materializing the full buffer.
+    while (row >= 0) {
+      const line = buffer.getLine(row);
+      if (line !== undefined && line.translateToString(true).trim() !== "") break;
+      row -= 1;
+    }
+    const collected: string[] = [];
+    while (row >= 0 && collected.length < maxLines) {
+      let current = "";
+      while (row >= 0) {
+        const line = buffer.getLine(row);
+        row -= 1;
+        if (line === undefined) break;
+        current = line.translateToString(true) + current;
+        if (!line.isWrapped) break;
+      }
+      collected.push(current);
+    }
+    collected.reverse();
+    return collected.join("\n");
   }
 
   /**
@@ -604,147 +626,84 @@ export class TerminalPump {
     this.terminal.scrollLines(lines);
   }
 
-  /** Convert accumulated finger travel into whole lines, keeping the remainder. */
-  private consumePixels(dy: number): void {
-    const step = consumeScrollPixels(this.touch.residual, dy, this.cellHeight());
-    this.touch.residual = step.residual;
-    this.scrollByLines(step.lines);
-  }
-
-  private readonly onTouchStart = (event: TouchEvent): void => {
-    this.stopFling();
-    // Two fingers is a pinch or a system gesture; leave it alone.
-    if (event.touches.length !== 1) {
-      this.touch.active = false;
+  /**
+   * Attach WebGL2 for the active tab only, keeping total browser WebGL contexts
+   * at most 1 regardless of how many shell tabs stay mounted. Context loss
+   * disposes cleanly and allows re-attaching on the next active transition.
+   */
+  private attachWebgl(): void {
+    if (
+      this.disposed ||
+      this.webglBroken ||
+      this.webglAddon !== null ||
+      !webgl2Available()
+    ) {
       return;
     }
-    const point = event.touches[0]!;
-    this.touch = {
-      active: true,
-      id: point.identifier,
-      lastY: point.clientY,
-      residual: 0,
-      velocity: 0,
-      movedPx: 0,
-    };
-  };
-
-  private readonly onTouchMove = (event: TouchEvent): void => {
-    if (!this.touch.active || this.disposed) return;
-    const point = Array.from(event.touches).find(
-      (candidate) => candidate.identifier === this.touch.id,
-    );
-    if (point === undefined) return;
-
-    // Dragging the content down walks back through history, the way dragging a
-    // page down does — so a downward finger is a negative line delta.
-    const dy = this.touch.lastY - point.clientY;
-    this.touch.lastY = point.clientY;
-    this.touch.movedPx += Math.abs(dy);
-    if (this.touch.movedPx < TOUCH_SLOP_PX) return;
-
-    // Past the slop this is a scroll, so keep the page and the sheet still.
-    event.preventDefault();
-    this.touch.velocity = dy;
-    this.consumePixels(dy);
-  };
-
-  private readonly onTouchEnd = (): void => {
-    if (!this.touch.active) return;
-    this.touch.active = false;
-    if (this.touch.movedPx < TOUCH_SLOP_PX) return;
-    const velocity = Math.max(
-      -FLING_MAX_PX_PER_FRAME,
-      Math.min(FLING_MAX_PX_PER_FRAME, this.touch.velocity),
-    );
-    if (Math.abs(velocity) < FLING_MIN_PX) return;
-    this.startFling(velocity);
-  };
-
-  private startFling(initial: number): void {
-    // A glide is decorative; the drag itself already scrolled. Users who asked
-    // the platform for less motion get exactly the drag.
-    if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
-    let velocity = initial;
-    const step = (): void => {
-      if (this.disposed) return;
-      this.consumePixels(velocity);
-      velocity *= FLING_DECAY;
-      if (Math.abs(velocity) < FLING_MIN_PX) {
-        this.flingFrame = null;
-        return;
-      }
-      this.flingFrame = window.requestAnimationFrame(step);
-    };
-    this.flingFrame = window.requestAnimationFrame(step);
-  }
-
-  private stopFling(): void {
-    if (this.flingFrame === null) return;
-    window.cancelAnimationFrame(this.flingFrame);
-    this.flingFrame = null;
-  }
-
-  /**
-   * The renderer rasterises each glyph once into a texture atlas and caches it
-   * forever. A webfont that is still loading when the terminal opens therefore
-   * gets baked in as tofu — the glyphs never repair themselves, because nothing
-   * invalidates the atlas when a font arrives. That is exactly the bundled
-   * symbol font's situation: it is a 1MB data URL the browser only decodes once
-   * something asks for a codepoint in its unicode-range.
-   *
-   * So ask for one explicitly, then drop the atlas once the font is really
-   * there. Cheap, and it runs once per terminal.
-   */
-  private warmSymbolFont(): void {
-    const fonts = document.fonts as FontFaceSet | undefined;
-    if (fonts === undefined) return;
-    const size = this.terminal.options.fontSize ?? 13;
-    void fonts
-      .load(`${size}px ${SYMBOL_FAMILY}`, SYMBOL_SAMPLE)
-      .then(() => fonts.ready)
-      .then(() => {
-        if (this.disposed) return;
-        this.terminal.clearTextureAtlas();
-      })
-      .catch(() => {
-        // No symbol font is a cosmetic loss, not a broken terminal.
-      });
-  }
-
-  /**
-   * WebGL is best-effort: a failed construction, a refused context, or a driver
-   * that later drops the context all fall back to the DOM renderer rather than
-   * leaving a dead canvas. Mirrors what bb's own terminal does.
-   */
-  private loadWebglRenderer(): void {
-    // Without WebGL2 the addon fails inside open(), outside this try, as an
-    // uncaught error; the DOM renderer is the right answer anyway.
-    if (!webgl2Available()) return;
     let addon: WebglAddon | null = null;
     let contextLoss: { dispose: () => void } | null = null;
     try {
       addon = new WebglAddon();
       contextLoss = addon.onContextLoss(() => {
-        contextLoss?.dispose();
-        addon?.dispose();
+        if (this.webglAddon === addon) {
+          this.detachWebgl();
+        } else {
+          contextLoss?.dispose();
+          addon?.dispose();
+        }
       });
       this.terminal.loadAddon(addon);
+      this.webglAddon = addon;
+      this.webglContextLoss = contextLoss;
     } catch {
+      this.webglBroken = true;
       contextLoss?.dispose();
       addon?.dispose();
     }
   }
 
+  private detachWebgl(): void {
+    const loss = this.webglContextLoss;
+    const addon = this.webglAddon;
+    this.webglContextLoss = null;
+    this.webglAddon = null;
+    // Capture the underlying GL context before addon.dispose() drops its
+    // internal renderer reference. @xterm/addon-webgl removes its canvas on
+    // dispose without invoking WEBGL_lose_context, which otherwise leaves the
+    // browser's WebGL2 context slot occupied until garbage collection.
+    const gl = readAddonWebglContext(addon);
+    try {
+      loss?.dispose();
+    } catch {
+      // Already disposed.
+    }
+    try {
+      addon?.dispose();
+    } catch {
+      // Already disposed.
+    }
+    try {
+      gl?.getExtension("WEBGL_lose_context")?.loseContext();
+    } catch {
+      // Context already lost or unavailable.
+    }
+  }
+
   /** Track replay writes so onData/onTitleChange stay muted until they land. */
-  private writeOutput(bytes: Uint8Array, isReplay: boolean): void {
+  private writeOutput(
+    bytes: Uint8Array,
+    isReplay: boolean,
+    onParsed?: () => void,
+  ): void {
     if (!isReplay) {
-      this.terminal.write(bytes);
+      if (onParsed === undefined) this.terminal.write(bytes);
+      else this.terminal.write(bytes, onParsed);
       return;
     }
     this.replayWrites += 1;
     this.terminal.write(bytes, () => {
       this.replayWrites -= 1;
+      onParsed?.();
     });
   }
 
@@ -826,13 +785,7 @@ export class TerminalPump {
     },
   ): void {
     if (this.socket !== socket || this.disposed) return;
-    if (info.replayStartSeq === null) {
-      // bb 0.35: attach cannot resume from a seq, so every reconnect would
-      // replay from wherever the server chose. Polling handles that bb fine.
-      this.socketUnsupported = true;
-      this.fallBackToPolling();
-      return;
-    }
+    const replayStartSeq = info.replayStartSeq ?? 0;
     if (this.transport === "poll") {
       // A retry got through: the socket takes over from the polling loop. A
       // read still out when this lands is dropped (see poll()), and anything
@@ -841,7 +794,7 @@ export class TerminalPump {
       this.stopPolling();
     }
     this.socketAttachedAt = Date.now();
-    const plan = planAttach(this.nextSeq, info.replayStartSeq, info.nextSeq);
+    const plan = planAttach(this.nextSeq, replayStartSeq, info.nextSeq);
     // The ring buffer wrapped past our cursor while we were away; redraw from
     // what is retained rather than splicing a hole into scrollback.
     if (plan.reset) this.terminal.reset();
@@ -866,26 +819,63 @@ export class TerminalPump {
     }
   }
 
+  private scheduleAck(socket: TerminalSocket, nextSeq: number): void {
+    if (this.socket !== socket || this.disposed) return;
+    this.pendingAckSeq =
+      this.pendingAckSeq === null ? nextSeq : Math.max(this.pendingAckSeq, nextSeq);
+    this.unackedChunks += 1;
+    if (this.unackedChunks >= ACK_BATCH_CHUNKS) {
+      this.flushAck(socket);
+      return;
+    }
+    if (this.ackTimer !== null) return;
+    this.ackTimer = window.setTimeout(() => {
+      this.ackTimer = null;
+      this.flushAck(socket);
+    }, ACK_FLUSH_MS);
+  }
+
+  private flushAck(socket: TerminalSocket): void {
+    if (this.ackTimer !== null) {
+      window.clearTimeout(this.ackTimer);
+      this.ackTimer = null;
+    }
+    const seq = this.pendingAckSeq;
+    this.pendingAckSeq = null;
+    this.unackedChunks = 0;
+    if (seq !== null && this.socket === socket && !this.disposed) {
+      socket.sendAck(seq);
+    }
+  }
+
   private onSocketOutput(
     socket: TerminalSocket,
     seq: number,
     dataBase64: string,
   ): void {
     if (this.socket !== socket || this.disposed) return;
-    // Already written (a reconnect that resumed a little early).
-    if (seq < this.nextSeq) return;
+    // Already written (a reconnect that resumed a little early); still ack so
+    // server backpressure never stalls on skipped duplicates.
+    if (seq < this.nextSeq) {
+      this.scheduleAck(socket, this.nextSeq);
+      return;
+    }
     const isReplay = this.replayUntilSeq !== null && seq < this.replayUntilSeq;
     if (this.replayUntilSeq !== null && seq + 1 >= this.replayUntilSeq) {
       this.replayUntilSeq = null;
     }
-    this.nextSeq = seq + 1;
-    this.writeOutput(base64ToBytes(dataBase64), isReplay);
+    const nextSeq = seq + 1;
+    this.nextSeq = nextSeq;
+    this.writeOutput(base64ToBytes(dataBase64), isReplay, () => {
+      this.scheduleAck(socket, nextSeq);
+    });
     if (!isReplay) this.noteLiveOutput();
   }
 
   private onSocketClosed(socket: TerminalSocket, attached: boolean): void {
     if (this.socket !== socket) return;
     this.socket = null;
+    this.clearAckState();
     if (this.disposed || this.status === "exited") return;
     // A connection that attached and then held is a healthy one that dropped
     // (a server restart, a network blip): retry it from the top. One that
@@ -932,8 +922,18 @@ export class TerminalPump {
     this.reconnectTimer = null;
   }
 
+  private clearAckState(): void {
+    if (this.ackTimer !== null) {
+      window.clearTimeout(this.ackTimer);
+      this.ackTimer = null;
+    }
+    this.pendingAckSeq = null;
+    this.unackedChunks = 0;
+  }
+
   private closeSocket(): void {
     this.clearReconnect();
+    this.clearAckState();
     this.socket?.dispose();
     this.socket = null;
   }
@@ -1235,11 +1235,13 @@ export class TerminalPump {
     const previous = this.mode;
     this.mode = mode;
     if (mode === "active") {
+      this.attachWebgl();
       this.fit();
       this.interval = FAST_INTERVAL;
       this.schedule(0);
       this.connectSocket();
     } else if (mode === "background") {
+      this.detachWebgl();
       this.backgroundSince = Date.now();
       // Leaving the screen is not news; arriving in the background from a
       // hidden window can start at the slow cadence straight away.
@@ -1248,6 +1250,7 @@ export class TerminalPump {
       // its own: it still has to say "this one printed something".
       this.connectSocket();
     } else {
+      this.detachWebgl();
       this.stopPolling();
       this.closeSocket();
       this.reconnectAttempt = 0;
@@ -1289,22 +1292,22 @@ export class TerminalPump {
     this.fit();
   }
 
-  refreshTheme(): void {
-    this.terminal.options.theme = resolveTerminalTheme(
-      this.options.container,
-    ).xterm;
+  refreshTheme(theme?: ITheme): void {
+    this.terminal.options.theme =
+      theme ?? resolveTerminalTheme(this.options.container).xterm;
   }
 
   dispose(): void {
     this.disposed = true;
-    this.stopFling();
+    this.detachWebgl();
+    this.touchScroll?.dispose();
+    this.touchScroll = null;
     if (this.selectionTimer !== null) window.clearTimeout(this.selectionTimer);
-    const el = this.options.container;
-    el.removeEventListener("contextmenu", this.onContextMenu);
-    el.removeEventListener("touchstart", this.onTouchStart);
-    el.removeEventListener("touchmove", this.onTouchMove);
-    el.removeEventListener("touchend", this.onTouchEnd);
-    el.removeEventListener("touchcancel", this.onTouchEnd);
+    if (this.resizeFrame !== null) {
+      window.cancelAnimationFrame(this.resizeFrame);
+      this.resizeFrame = null;
+    }
+    this.options.container.removeEventListener("contextmenu", this.onContextMenu);
     this.stopPolling();
     this.closeSocket();
     this.resizeObserver?.disconnect();

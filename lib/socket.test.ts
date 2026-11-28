@@ -62,19 +62,13 @@ function setup() {
 const session = { id: "t1", status: "running", exitCode: null };
 
 describe("terminalSocketUrl", () => {
-  it("resumes after the given seq, on the page's own origin", () => {
+  it("resumes after the given seq with outputAcks enabled, on the page's own origin", () => {
     expect(
       terminalSocketUrl({ protocol: "https:", host: "me.getbb.app" }, "term 1", 42),
-    ).toBe("wss://me.getbb.app/ws/terminals/term%201?sinceSeq=42");
+    ).toBe("wss://me.getbb.app/ws/terminals/term%201?sinceSeq=42&outputAcks=1");
     expect(
       terminalSocketUrl({ protocol: "http:", host: "localhost:3000" }, "t", 0),
-    ).toBe("ws://localhost:3000/ws/terminals/t?sinceSeq=0");
-  });
-
-  it("never asks for output acks, which bb before 0.46 rejects", () => {
-    expect(
-      terminalSocketUrl({ protocol: "http:", host: "h" }, "t", 0),
-    ).not.toContain("outputAcks");
+    ).toBe("ws://localhost:3000/ws/terminals/t?sinceSeq=0&outputAcks=1");
   });
 });
 
@@ -232,14 +226,16 @@ describe("TerminalSocket", () => {
     }
   });
 
-  it("sends keystrokes and resizes in bb's wire format", () => {
+  it("sends keystrokes, resizes, and output acks in bb's wire format", () => {
     const { fake, socket } = setup();
     fake.open();
     socket.sendInput("bHM=");
     socket.sendResize(120, 40);
+    socket.sendAck(15);
     expect(fake.sent).toEqual([
       { type: "input", dataBase64: "bHM=" },
       { type: "resize", cols: 120, rows: 40 },
+      { type: "ack", nextSeq: 15 },
     ]);
   });
 

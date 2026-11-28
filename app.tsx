@@ -4,22 +4,25 @@
 // document.body, outside bb's component tree. Around it:
 //
 // - a host-rendered button in the sidebar footer next to Settings;
-// - two invisible app overlays that *can* read bb's React context, and report
+// - three invisible app overlays that *can* read bb's React context, and report
 //   what the window cannot see on its own: which thread is in view (so "a
-//   shell here" means its worktree) and which composers are on screen (so
-//   terminal output can be handed to the agent);
-// - palette commands, listed under Plugins and rebindable in Settings →
+//   shell here" means its worktree), which composers are on screen (so
+//   terminal output can be handed to the agent), and realtime tab signals (so
+//   open windows across devices stay in sync);
+// - palette commands, listed under Plugins and rebindable in Settings ->
 //   Keyboard;
 // - "Paste into terminal" on chat messages and selections.
 //
 // All of it drives the same external controller, so nothing depends on mount
 // order.
-import { createElement, useEffect } from "react";
+import { createElement, useEffect, useRef } from "react";
 import { createRoot } from "react-dom/client";
 import {
   definePluginApp,
   useBbContext,
   useComposers,
+  useRealtime,
+  useRealtimeConnectionState,
   type PluginCommandContext,
   type PluginCommandRegistration,
 } from "@get-bb/plugin-sdk/app";
@@ -33,6 +36,7 @@ import {
   type ComposerHandle,
   type HostContext,
 } from "@/lib/controller";
+import { rootScopeAttributes } from "@/lib/portal-scope";
 import "@xterm/xterm/css/xterm.css";
 import "./styles.css";
 
@@ -57,6 +61,28 @@ function ComposerBridge() {
   return null;
 }
 
+/** Relays live tab changes and realtime reconnects into the floating window. */
+function RealtimeBridge() {
+  const connectionState = useRealtimeConnectionState();
+  const sawConnected = useRef(false);
+  useRealtime("tabs", (payload) => {
+    const revision =
+      typeof payload === "object" &&
+      payload !== null &&
+      typeof (payload as { revision?: unknown }).revision === "number"
+        ? (payload as { revision: number }).revision
+        : null;
+    windowController.notifyRemoteTabs(revision);
+  });
+  useEffect(() => {
+    if (connectionState === "connected") {
+      if (sawConnected.current) windowController.notifyRemoteTabs(null);
+      sawConnected.current = true;
+    }
+  }, [connectionState]);
+  return null;
+}
+
 function contextOf(command: PluginCommandContext): HostContext {
   return { projectId: command.projectId ?? null, threadId: command.threadId ?? null };
 }
@@ -66,6 +92,9 @@ export default definePluginApp((app) => {
     id: "floating-window",
     mount({ signal }) {
       const container = document.createElement("div");
+      const scope = rootScopeAttributes();
+      container.setAttribute("data-bb-plugin-root", scope["data-bb-plugin-root"]);
+      container.setAttribute("data-bb-plugin", scope["data-bb-plugin"]);
       document.body.append(container);
       const root = createRoot(container);
       root.render(createElement(FloatingTerminal));
@@ -93,9 +122,10 @@ export default definePluginApp((app) => {
   });
 
   // Separate overlays, so a host change that breaks one hook cannot take the
-  // other down with it: bb contains a crash to the overlay that threw.
+  // others down with it: bb contains a crash to the overlay that threw.
   app.slots.experimental_appOverlay({ id: "context", component: ContextBridge });
   app.slots.experimental_appOverlay({ id: "composers", component: ComposerBridge });
+  app.slots.experimental_appOverlay({ id: "realtime", component: RealtimeBridge });
 
   const commands: PluginCommandRegistration[] = [
     {
@@ -113,6 +143,36 @@ export default definePluginApp((app) => {
       id: "new",
       title: "Floating Terminal: New shell in…",
       run: () => windowController.dispatch({ kind: "pick" }),
+    },
+    {
+      id: "duplicate",
+      title: "Floating Terminal: Duplicate tab",
+      isAvailable: () => windowController.hasTabs(),
+      run: () => windowController.dispatch({ kind: "duplicate" }),
+    },
+    {
+      id: "close",
+      title: "Floating Terminal: Close active tab",
+      isAvailable: () => windowController.hasTabs(),
+      run: () => windowController.dispatch({ kind: "close" }),
+    },
+    {
+      id: "rename",
+      title: "Floating Terminal: Rename tab",
+      isAvailable: () => windowController.hasTabs(),
+      run: () => windowController.dispatch({ kind: "rename" }),
+    },
+    {
+      id: "next-tab",
+      title: "Floating Terminal: Next tab",
+      isAvailable: () => windowController.hasMultipleTabs(),
+      run: () => windowController.dispatch({ kind: "next-tab" }),
+    },
+    {
+      id: "prev-tab",
+      title: "Floating Terminal: Previous tab",
+      isAvailable: () => windowController.hasMultipleTabs(),
+      run: () => windowController.dispatch({ kind: "prev-tab" }),
     },
     {
       id: "find",

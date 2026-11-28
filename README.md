@@ -102,7 +102,7 @@ it reads as coming out of the button that opened it.
 Maximize (the button, or double-clicking the title bar) grows the window to the
 viewport minus a sliver and restores it exactly. The <kbd>⋯</kbd> menu also snaps
 it to the left or right half, or to a full-width strip along the bottom the way
-an editor's terminal panel sits.
+an editor's terminal panel sits, and resets it back to the default corner.
 
 </td>
 </tr>
@@ -189,10 +189,11 @@ The terminal is next to an agent for a reason, so text crosses between them:
   the thread's composer, fenced, with the caret placed after it: the build error
   becomes a question in one click. Without a selection, the <kbd>⋯</kbd> menu and
   the right-click menu send the recent tail of the scrollback.
-- **Palette commands.** *Floating Terminal: New shell here*, *New shell in…*,
-  *Show or hide*, *Find*, *Clear* and *Restart* are in bb's quick palette
-  (<kbd>Cmd/Ctrl</kbd> <kbd>Shift</kbd> <kbd>P</kbd>), and any of them can be given
-  a shortcut in **Settings → Keyboard**.
+- **Palette commands.** *Floating Terminal: Show or hide*, *New shell here*,
+  *New shell in…*, *Duplicate tab*, *Close active tab*, *Rename tab*, *Next tab*,
+  *Previous tab*, *Find in scrollback*, *Clear scrollback* and *Restart shell*
+  are in bb's quick palette (<kbd>Cmd/Ctrl</kbd> <kbd>Shift</kbd> <kbd>P</kbd>),
+  and any of them can be given a shortcut in **Settings → Keyboard**.
 
 ## It asks where, not what
 
@@ -308,10 +309,10 @@ yellows move with it, instead of sitting on a palette of their own.
 **Icons render everywhere.** A shell that prints file icons (`eza --icons`, a
 powerline prompt) needs a Nerd Font, and on a desktop that works only because
 the OS has one installed to fall back to. A phone has none and bb ships none, so
-every icon came out as a tofu box. The plugin carries the Nerd Font symbol set
-itself (`fonts/`), listed last in the stack and restricted by `unicode-range`,
-so an installed Nerd Font still wins and this only draws the codepoints nothing
-else can.
+every icon came out as a tofu box. The plugin serves the Nerd Font symbol set
+lazily over HTTP (`fonts/nerd-symbols.woff2`, cached immutably), listed last in
+the stack and restricted by `unicode-range`: desktops with an installed Nerd Font
+skip fetching it altogether, and devices without one draw the missing codepoints.
 
 **Tabs name themselves.** A tab is named for the directory it runs in, and takes
 the shell's title when the shell sets one worth having: `npm run dev` while that
@@ -355,36 +356,43 @@ take shortcuts in **Settings → Keyboard**.
 
 ```
 app.tsx                       contentScript (React root), sidebar button, palette
-│                             commands, the message action, two context overlays
-├── lib/controller.ts         external store + command bus; route and composers
+│                             commands, message action, three context overlays
+├── lib/controller.ts         external store + command bus; route, composers, sync
+├── hooks/
+│   ├── use-window-frame.ts   drag, resize, snap, maximize, visualViewport tracking
+│   ├── use-host-theme.ts     rAF-coalesced theme observer shared across tabs
+│   └── use-terminal-find.ts  scrollback search state and tab-switch cleanup
 └── components/
-    ├── floating-terminal.tsx the window: geometry, server sync, layout
+    ├── floating-terminal.tsx the window: server sync, tabs, commands, layout
+    ├── empty-state.tsx       directory picker empty state
     ├── shell-picker.tsx      the directory list, shared by both entry points
     ├── tab-bar.tsx           the tab strip: rename, reorder, activity
-    ├── window-menu.tsx       the ⋯ menu
+    ├── window-menu.tsx       the ⋯ menu (duplicate, restart, snap, reset)
     ├── terminal-overlays.tsx right-click menu, shortcut sheet, pills
     ├── find-bar.tsx          find in scrollback
     ├── key-toolbar.tsx       the phone sheet's key bar
     └── terminal-view.tsx     one tab's terminal; owns a TerminalPump
 
-server.ts                     RPC over bb.sdk.terminals; tab list in kv
-lib/pump.ts                   one xterm <-> one PTY
-lib/socket.ts                 bb's /ws/terminals socket (RPC is the fallback)
+server.ts                     RPC over bb.sdk.terminals, HTTP font route, realtime
+lib/pump.ts                   one xterm <-> one PTY, active-tab WebGL lifecycle
+lib/touch-scroll.ts           touch drag + momentum scrolling for mobile xterm
+lib/socket.ts                 bb's /ws/terminals socket with outputAcks=1
+lib/symbol-font.ts            lazy FontFace registration and Nerd Font detection
 lib/late-ime-input.ts         iOS input xterm drops after a 229 keydown
-lib/portal-scope.ts           tags portaled overlays for the plugin's CSS
+lib/portal-scope.ts           tags root + portaled overlays for the plugin's CSS
 lib/tabs.ts                   pure reducer for the tab strip
 lib/terminal-io.ts            input chunking, shell-title filtering
 lib/keys.ts                   the on-screen key bar's sequences
 lib/scroll.ts                 finger travel -> whole terminal lines
 lib/viewport.ts               visualViewport -> sheet height, keyboard state
 lib/scopes.ts                 which directories are offered, and in what order
-lib/frame.ts                  drag, resize, clamping, persistence
-lib/theme.ts                  bb's oklch tokens -> an xterm palette
+lib/frame.ts                  drag, resize, clamping, persistence, reset
+lib/theme.ts                  bb's oklch tokens -> cached xterm palette
 lib/rpc.ts                    fetch twin of the useRpc hook
 lib/commands.ts               message text -> a command; output -> the composer
 lib/host.ts                   bb's clipboard writer
 lib/prefs.ts                  the per-device text size
-fonts/nerd-symbols.css        generated: the Nerd Font symbol set, inlined
+fonts/nerd-symbols.woff2      bundled Symbols Nerd Font Mono WOFF2 served lazily
 ```
 
 </details>
@@ -402,21 +410,20 @@ flowchart LR
 
 **Output is streamed over bb's own terminal socket, polled only as a
 fallback.** The window lives in bb's page, so `lib/socket.ts` opens the same
-same-origin `/ws/terminals/:id` socket bb's terminal panel uses: keystrokes go
-up it as they are typed and output is pushed down as the pty writes it. In the
-same page on the same machine, that took a keystroke's echo from a median of
-~55 ms (an HTTP write, then waiting for the next 40 ms poll) to ~10 ms. Every
-tab in an open window holds one, none are held while the window is hidden,
-and a reconnect resumes from the last byte written. Only what every bb since
-0.36 speaks is used, with no output acks. A tab whose socket closes three times
-in a row without holding (a proxy that refuses the upgrade, or bb restarting)
-uses the plugin RPC instead, and tries the socket again every 30 s and whenever
-its window is shown. On the RPC, `lib/pump.ts` polls: 40 ms while bytes are
-moving, backing off to 320 ms when the shell is quiet, and every 2 s for a
-background tab. Resizes go over the RPC, apart from one sent up the socket on
-attach by a tab that has been on screen: bb takes a socket resize only from the
-session's most recently attached socket, so with a tab open on two devices the
-other one's would be dropped.
+same-origin `/ws/terminals/:id?sinceSeq=...&outputAcks=1` socket bb's terminal
+panel uses: keystrokes go up it as they are typed, output is pushed down as the
+pty writes it, and coalesced `{ type: "ack", nextSeq }` frames flow back after
+xterm parses chunks so heavy bursts stay paced without dropping the socket.
+Every tab in an open window holds one, none are held while the window is hidden,
+and a reconnect resumes from the last byte written. A tab whose socket closes
+three times in a row without holding (a proxy that refuses the upgrade, or bb
+restarting) uses the plugin RPC instead, and tries the socket again every 30 s
+and whenever its window is shown. On the RPC, `lib/pump.ts` polls: 40 ms while
+bytes are moving, backing off to 320 ms when the shell is quiet, and every 2 s
+for a background tab. Resizes go over the RPC, apart from one sent up the socket
+on attach by a tab that has been on screen: bb takes a socket resize only from
+the session's most recently attached socket, so with a tab open on two devices
+the other one's would be dropped.
 
 </details>
 
@@ -428,8 +435,9 @@ root into `document.body`, outside bb's component tree, so `useRpc`,
 `useSettings` and `useBbContext` are unavailable there. `lib/rpc.ts` speaks the
 plugin RPC wire format (`POST /api/v1/plugins/<id>/rpc/<method>`) directly and
 is typed off the same `rpcContract`. What the window needs from bb's context
-(which thread is in view, which composers are on screen) two invisible app
-overlays read and report into `lib/controller.ts`.
+(which thread is in view, which composers are on screen, and realtime tab
+updates across devices) three invisible app overlays read and report into
+`lib/controller.ts`.
 
 **Everything the window portals must stack above it.** Menus, the phone
 drawer and tooltips render outside the window, at the end of `<body>`. The
@@ -505,10 +513,10 @@ pinned in `components.json` to the bb release you are running:
 npx shadcn add @bb/table @bb/command
 ```
 
-React, `react-dom/client`, the radix portal primitives and `sonner` are
-provided by the bb app at runtime and never bundled; everything else (xterm,
-hugeicons, tailwind-merge) bundles from `node_modules`. Ship `dist/` so
-consumers never need npm.
+React, `react-dom/client`, the radix portal primitives, `sonner`, `vaul`,
+`clsx`, `tailwind-merge`, `class-variance-authority`, and bb's built-in icon
+pack are provided by the bb app at runtime and never bundled; xterm and `cmdk`
+bundle from `node_modules`. Ship `dist/` so consumers never need npm.
 
 </details>
 
@@ -516,7 +524,7 @@ consumers never need npm.
 
 [MIT](LICENSE).
 
-`fonts/nerd-symbols.css` carries Symbols Nerd Font Mono from
+`fonts/nerd-symbols.woff2` carries Symbols Nerd Font Mono from
 [Nerd Fonts](https://github.com/ryanoasis/nerd-fonts) (MIT, see
 `fonts/LICENSE-nerd-fonts`), which aggregates icon sets under their own upstream
 licenses. See `fonts/README.md` for provenance and how to rebuild it.

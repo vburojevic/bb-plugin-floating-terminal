@@ -117,7 +117,23 @@ export function tabsReducer(state: TabsState, action: TabsAction): TabsState {
   switch (action.type) {
     case "synced": {
       // Stale reply from a request that started before a newer one landed.
-      if (action.snapshot.revision <= state.revision) return state;
+      // Still honor an explicit focusId (e.g. a local openTab/restartTab whose
+      // realtime broadcast triggered sync() ahead of the HTTP response).
+      if (action.snapshot.revision <= state.revision) {
+        if (action.focusId !== undefined) {
+          const target = state.tabs.find((tab) => tab.terminalId === action.focusId);
+          if (target !== undefined) {
+            const tabs =
+              target.activity === "none"
+                ? state.tabs
+                : state.tabs.map((tab) =>
+                    tab === target ? { ...tab, activity: "none" as const } : tab,
+                  );
+            return { ...state, tabs, activeId: action.focusId };
+          }
+        }
+        return state;
+      }
 
       const previous = new Map(
         state.tabs.map((tab) => [tab.terminalId, tab] as const),

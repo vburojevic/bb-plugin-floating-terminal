@@ -133,20 +133,48 @@ export function ShortcutsPanel({ onClose }: { onClose: () => void }) {
   onCloseRef.current = onClose;
 
   useEffect(() => {
+    const previouslyFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     // After the menu that opened this has finished handing focus back.
     const frame = window.requestAnimationFrame(() => closeRef.current?.focus());
-    // Escape closes it wherever focus ended up — including back in the
-    // terminal, where it would otherwise just reach the shell.
+    // Escape closes it wherever focus ended up, and Tab stays on the single
+    // focusable control inside the modal so focus never escapes behind the scrim.
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
-      event.preventDefault();
-      event.stopPropagation();
-      onCloseRef.current();
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        onCloseRef.current();
+        return;
+      }
+      if (event.key === "Tab") {
+        const active = document.activeElement;
+        const hostWindow = closeRef.current?.closest(".bb-ft-window");
+        if (
+          active !== null &&
+          active !== document.body &&
+          hostWindow != null &&
+          !hostWindow.contains(active)
+        ) {
+          return;
+        }
+        event.preventDefault();
+        closeRef.current?.focus();
+      }
     };
     window.addEventListener("keydown", onKeyDown, { capture: true });
     return () => {
       window.cancelAnimationFrame(frame);
       window.removeEventListener("keydown", onKeyDown, { capture: true });
+      if (
+        previouslyFocused !== null &&
+        previouslyFocused.isConnected &&
+        previouslyFocused.closest("[inert]") === null &&
+        (document.activeElement === null ||
+          document.activeElement === document.body ||
+          document.activeElement === closeRef.current)
+      ) {
+        previouslyFocused.focus();
+      }
     };
   }, []);
 
