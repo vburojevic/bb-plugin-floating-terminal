@@ -15,11 +15,24 @@ export const SYMBOL_SAMPLE = "\ue0a0";
 export const SYMBOL_UNICODE_RANGE =
   "U+23FB-23FE, U+2665, U+26A1, U+2600-27BF, U+2B00-2BFF, U+E000-F8FF, U+F0000-FFFFD";
 
+declare const __BB_FT_FONT_HASH__: string | undefined;
+
+const BUNDLED_FONT_HASH =
+  typeof __BB_FT_FONT_HASH__ === "string" && __BB_FT_FONT_HASH__ !== ""
+    ? __BB_FT_FONT_HASH__
+    : null;
+
 let registeredFace: FontFace | null = null;
 let installedNerdFont: boolean | null = null;
 
-export function symbolFontUrl(pluginId = resolvedPluginId()): string {
-  return `/api/v1/plugins/${encodeURIComponent(pluginId)}/http/fonts/nerd-symbols.woff2`;
+export function symbolFontUrl(
+  pluginId = resolvedPluginId(),
+  version: string | null = BUNDLED_FONT_HASH,
+): string {
+  const base = `/api/v1/plugins/${encodeURIComponent(pluginId)}/http/fonts/nerd-symbols.woff2`;
+  return version !== null && version !== ""
+    ? `${base}?v=${encodeURIComponent(version)}`
+    : base;
 }
 
 type MutableFontFaceSet = FontFaceSet & {

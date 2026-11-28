@@ -51,12 +51,15 @@ afterEach(() => {
 });
 
 describe("symbol-font", () => {
-  it("encodes the plugin id into the HTTP font route URL", () => {
+  it("encodes the plugin id and optional version hash into the HTTP font route URL", () => {
     expect(symbolFontUrl("floating-terminal")).toBe(
       "/api/v1/plugins/floating-terminal/http/fonts/nerd-symbols.woff2",
     );
     expect(symbolFontUrl("my plugin/v1")).toBe(
       "/api/v1/plugins/my%20plugin%2Fv1/http/fonts/nerd-symbols.woff2",
+    );
+    expect(symbolFontUrl("floating-terminal", "abcd1234")).toBe(
+      "/api/v1/plugins/floating-terminal/http/fonts/nerd-symbols.woff2?v=abcd1234",
     );
   });
 

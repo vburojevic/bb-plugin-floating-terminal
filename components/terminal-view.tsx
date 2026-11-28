@@ -3,10 +3,16 @@
 // Every open tab stays mounted so its xterm buffer and scroll position survive
 // tab switches; inactive tabs are display:none and poll slowly (or not at all
 // while the window is hidden), so a tab you are not looking at costs little.
-import { useEffect, useRef } from "react";
+//
+// The pump itself (xterm + its addons) is loaded on demand from dist/lazy/
+// when the window opens, so bb pages that never open a terminal pay none of
+// xterm's bundle cost.
+import { useEffect, useRef, useState } from "react";
 import type { ITheme } from "@xterm/xterm";
 import type { PluginRpcClient } from "@get-bb/plugin-sdk/app";
-import { TerminalPump, type PumpMode } from "@/lib/pump";
+import { Button } from "@/components/ui/button";
+import type { PumpMode, TerminalPump } from "@/lib/pump";
+import { loadPumpModule } from "@/lib/pump-chunk";
 import type { TabStatus } from "@/lib/tabs";
 import type { rpcContract } from "../server";
 import { cn } from "@/lib/utils";
@@ -67,58 +73,87 @@ export function TerminalView({
   const pumpRef = useRef<TerminalPump | null>(null);
   const suppressAutoFocusRef = useRef(suppressAutoFocus);
   suppressAutoFocusRef.current = suppressAutoFocus;
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
 
-  // Callbacks live in a ref so the pump effect depends only on terminalId and
-  // never tears down a live terminal because a parent re-rendered.
+  // Callbacks and live props live in refs so the pump effect depends only on
+  // terminalId and retry attempt, applying the latest state once the chunk resolves.
   const handlersRef = useRef(handlers);
   handlersRef.current = handlers;
+  const latestRef = useRef({ mode, fontSize, theme });
+  latestRef.current = { mode, fontSize, theme };
 
   useEffect(() => {
     const container = containerRef.current;
     if (container === null) return;
     const h = () => handlersRef.current;
+    let cancelled = false;
+    let raf: number | null = null;
+    let pump: TerminalPump | null = null;
+    setLoadError(null);
 
-    const pump = new TerminalPump({
-      container,
-      rpc,
-      terminalId,
-      fontSize,
-      initialMode: mode,
-      theme: theme ?? undefined,
-      onStatus: (status, detail) => h().onStatus(terminalId, status, detail),
-      onTitle: (title) => h().onTitle(terminalId, title),
-      onCtrlArmed: (armed) => h().onCtrlArmed(armed),
-      onFindRequested: () => h().onFindRequested(),
-      onScrollState: (bottom, newOutput) =>
-        h().onScrollState(terminalId, bottom, newOutput),
-      onSearchResults: (results) => h().onSearchResults(terminalId, results),
-      onActivity: (activity) => h().onActivity(terminalId, activity),
-      onSelection: (text) => h().onSelection(terminalId, text),
-      onContextMenu: (x, y) => h().onContextMenu(terminalId, x, y),
-      onRequestRestart: () => h().onRequestRestart(terminalId),
-      onToggleRequested: () => h().onToggleRequested(),
-      onNewHereRequested: () => h().onNewHereRequested(),
-      copyText: (text) => h().copyText(text),
-    });
-    pumpRef.current = pump;
-    onPumpReady(terminalId, pump);
+    void loadPumpModule()
+      .then(({ TerminalPump: Pump }) => {
+        if (cancelled) return;
+        const latest = latestRef.current;
+        const created = new Pump({
+          container,
+          rpc,
+          terminalId,
+          fontSize: latest.fontSize,
+          initialMode: latest.mode,
+          theme: latest.theme ?? undefined,
+          onStatus: (status, detail) => h().onStatus(terminalId, status, detail),
+          onTitle: (title) => h().onTitle(terminalId, title),
+          onCtrlArmed: (armed) => h().onCtrlArmed(armed),
+          onFindRequested: () => h().onFindRequested(),
+          onScrollState: (bottom, newOutput) =>
+            h().onScrollState(terminalId, bottom, newOutput),
+          onSearchResults: (results) => h().onSearchResults(terminalId, results),
+          onActivity: (activity) => h().onActivity(terminalId, activity),
+          onSelection: (text) => h().onSelection(terminalId, text),
+          onContextMenu: (x, y) => h().onContextMenu(terminalId, x, y),
+          onRequestRestart: () => h().onRequestRestart(terminalId),
+          onToggleRequested: () => h().onToggleRequested(),
+          onNewHereRequested: () => h().onNewHereRequested(),
+          copyText: (text) => h().copyText(text),
+        });
+        pump = created;
+        pumpRef.current = created;
+        onPumpReady(terminalId, created);
+        if (latest.mode === "active" && !suppressAutoFocusRef.current) {
+          created.focus();
+        }
 
-    // Let layout settle before the first fit so cols/rows are real, then
-    // replay scrollback and start polling.
-    const raf = window.requestAnimationFrame(() => {
-      pump.fit();
-      pump.start();
-    });
+        // Let layout settle before the first fit so cols/rows are real, then
+        // replay scrollback and start polling.
+        raf = window.requestAnimationFrame(() => {
+          raf = null;
+          if (cancelled) return;
+          created.fit();
+          created.start();
+        });
+      })
+      .catch((error: unknown) => {
+        if (cancelled) return;
+        const message =
+          error instanceof Error ? error.message : "Could not load terminal renderer";
+        setLoadError(message);
+        h().onStatus(terminalId, "error", message);
+      });
 
     return () => {
-      window.cancelAnimationFrame(raf);
-      onPumpGone(terminalId);
-      pumpRef.current = null;
-      pump.dispose();
+      cancelled = true;
+      if (raf !== null) window.cancelAnimationFrame(raf);
+      if (pump !== null) {
+        onPumpGone(terminalId);
+        pumpRef.current = null;
+        pump.dispose();
+      }
     };
-    // rpc, initial mode/theme, and fontSize are read at mount; updates apply below.
+    // rpc and initial mode/theme/fontSize are read via refs; updates apply below.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [terminalId]);
+  }, [terminalId, attempt]);
 
   useEffect(() => {
     pumpRef.current?.setMode(mode);
@@ -141,12 +176,29 @@ export function TerminalView({
 
   return (
     <div
-      ref={containerRef}
       role="tabpanel"
       id={`bb-ft-panel-${terminalId}`}
       aria-labelledby={`bb-ft-tab-${terminalId}`}
       aria-hidden={mode !== "active"}
-      className={cn("size-full", mode === "active" ? "block" : "hidden")}
-    />
+      className={cn("relative size-full", mode === "active" ? "block" : "hidden")}
+    >
+      <div ref={containerRef} className="size-full" />
+      {loadError !== null ? (
+        <div
+          role="alert"
+          className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-background/95 p-4 text-center text-xs text-muted-foreground"
+        >
+          <p>Could not load terminal renderer: {loadError}</p>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => setAttempt((n) => n + 1)}
+          >
+            Retry
+          </Button>
+        </div>
+      ) : null}
+    </div>
   );
 }
