@@ -18,11 +18,13 @@
       ]
     },
     "noEmit": true,
+    "resolveJsonModule": true,
     "skipLibCheck": true
   },
   "include": [
     "server.ts",
     "app.tsx",
+    "chunks",
     "types",
     "components",
     "lib",

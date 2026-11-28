@@ -20,7 +20,8 @@
 //     applied, so a slow `init` can never resurrect a closed tab or drop a
 //     freshly opened one just because it started earlier.
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { access, readFile } from "node:fs/promises";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { worktreeLabel } from "./lib/scopes";
@@ -31,7 +32,63 @@ import { z } from "zod";
 const REPLAY_TAIL_BYTES = 256_000;
 /** HTTP route that serves the bundled Nerd Font symbols lazily as binary WOFF2. */
 const FONT_ROUTE_PATH = "/fonts/nerd-symbols.woff2";
-const FONT_CACHE_CONTROL = "public, max-age=31536000, immutable";
+const IMMUTABLE_CACHE = "public, max-age=31536000, immutable";
+const REVALIDATING_CACHE = "public, max-age=86400, stale-while-revalidate=604800";
+
+/** Parse an Accept-Encoding header per RFC 9110 (case-insensitive, respects q=0 and weights). */
+export function pickEncoding(
+  acceptHeader: string | undefined,
+  available: { br: boolean; gzip: boolean },
+): "br" | "gzip" | null {
+  if (!acceptHeader) return null;
+  const weights = new Map<string, number>();
+  for (const part of acceptHeader.split(",")) {
+    const segments = part.trim().split(";");
+    const coding = segments[0]?.trim().toLowerCase();
+    if (!coding) continue;
+    let q = 1;
+    let valid = true;
+    for (let i = 1; i < segments.length; i += 1) {
+      const param = segments[i]!.trim();
+      const match = /^q\s*=\s*(.+)$/i.exec(param);
+      if (!match) continue;
+      const parsed = Number(match[1]!.trim());
+      if (!Number.isFinite(parsed) || parsed < 0 || parsed > 1) {
+        valid = false;
+        break;
+      }
+      q = parsed;
+    }
+    if (!valid) continue;
+    const prev = weights.get(coding);
+    if (prev === undefined || q > prev) weights.set(coding, q);
+  }
+  const star = weights.get("*") ?? 0;
+  const weightOf = (coding: "br" | "gzip"): number => {
+    const explicit = weights.get(coding);
+    return explicit !== undefined ? explicit : star;
+  };
+  const brQ = available.br ? weightOf("br") : 0;
+  const gzipQ = available.gzip ? weightOf("gzip") : 0;
+  if (brQ <= 0 && gzipQ <= 0) return null;
+  return brQ >= gzipQ ? "br" : "gzip";
+}
+
+function pluginDir(): string {
+  return import.meta.dirname ?? path.dirname(fileURLToPath(import.meta.url));
+}
+
+async function firstExisting(candidates: readonly string[]): Promise<string | null> {
+  for (const candidate of candidates) {
+    try {
+      await access(candidate);
+      return candidate;
+    } catch {
+      // try next candidate
+    }
+  }
+  return null;
+}
 
 const scopeSchema = z.object({
   /** Stable id: `home:<hostId>` or `project:<projectId>`. */
@@ -343,32 +400,99 @@ async function withSdkSignal<T>(
 interface FontAsset {
   bytes: Uint8Array<ArrayBuffer>;
   etag: string;
+  hash: string;
 }
 
-let cachedFontAsset: FontAsset | null | undefined;
+let cachedFontAssetPromise: Promise<FontAsset | null> | null = null;
 
 /**
- * Resolve `fonts/nerd-symbols.woff2` whether running directly from `server.ts`
- * (path install) or from the built `dist/server.js` bundle (git/npm install).
+ * Resolve `fonts/nerd-symbols.woff2` asynchronously whether running directly
+ * from `server.ts` (path install) or from `dist/server.js` (git/npm install).
  */
-function loadFontAsset(): FontAsset | null {
-  if (cachedFontAsset !== undefined) return cachedFontAsset;
-  const candidates = [
-    new URL("./fonts/nerd-symbols.woff2", import.meta.url),
-    new URL("../fonts/nerd-symbols.woff2", import.meta.url),
-  ];
-  for (const candidate of candidates) {
-    const filePath = fileURLToPath(candidate);
-    if (!existsSync(filePath)) continue;
-    const raw = readFileSync(filePath);
+async function loadFontAsset(): Promise<FontAsset | null> {
+  if (cachedFontAssetPromise !== null) return cachedFontAssetPromise;
+  const here = pluginDir();
+  const pending = (async (): Promise<FontAsset | null> => {
+    const filePath = await firstExisting([
+      path.join(here, "fonts", "nerd-symbols.woff2"),
+      path.resolve(here, "..", "fonts", "nerd-symbols.woff2"),
+    ]);
+    if (filePath === null) return null;
+    const raw = await readFile(filePath);
     const bytes = new Uint8Array(new ArrayBuffer(raw.byteLength));
     bytes.set(raw);
-    const etag = `"${createHash("sha256").update(raw).digest("hex").slice(0, 16)}"`;
-    cachedFontAsset = { bytes, etag };
-    return cachedFontAsset;
+    const digest = createHash("sha256").update(raw).digest("hex");
+    return {
+      bytes,
+      etag: `"${digest.slice(0, 16)}"`,
+      hash: digest.slice(0, 8),
+    };
+  })().catch(() => {
+    if (cachedFontAssetPromise === pending) cachedFontAssetPromise = null;
+    return null;
+  });
+  cachedFontAssetPromise = pending;
+  return pending;
+}
+
+async function registerChunkRoutes(bb: BbPluginApi): Promise<void> {
+  const here = pluginDir();
+  // On-demand JS chunks (dist/lazy/, committed) with immutable caching and
+  // precompressed brotli/gzip variants. Uses dist/lazy/ so bb's plugin-build
+  // (which owns dist/chunks/) never deletes them.
+  const chunkManifest = await firstExisting([
+    path.join(here, "dist", "lazy", "manifest.json"),
+    path.join(here, "lazy", "manifest.json"),
+  ]);
+  if (chunkManifest === null) {
+    bb.log.warn("no dist/lazy/manifest.json: run npm run build:chunks");
+    return;
   }
-  cachedFontAsset = null;
-  return null;
+  const chunkDir = path.dirname(chunkManifest);
+  const manifest = JSON.parse(await readFile(chunkManifest, "utf8")) as {
+    files: Record<string, number>;
+  };
+  for (const name of Object.keys(manifest.files)) {
+    const file = path.join(chunkDir, name);
+    const identity = new Uint8Array(await readFile(file));
+    const br = await readFile(`${file}.br`)
+      .then((b) => new Uint8Array(b))
+      .catch(() => null);
+    const gzip = await readFile(`${file}.gz`)
+      .then((b) => new Uint8Array(b))
+      .catch(() => null);
+    const type = name.endsWith(".css")
+      ? "text/css; charset=utf-8"
+      : "text/javascript; charset=utf-8";
+    const serveChunk =
+      (method: "GET" | "HEAD") =>
+      (c: { req: { header: (k: string) => string | undefined } }) => {
+        const encoding = pickEncoding(c.req.header("accept-encoding"), {
+          br: br !== null,
+          gzip: gzip !== null,
+        });
+        const body =
+          encoding === "br" && br !== null
+            ? br
+            : encoding === "gzip" && gzip !== null
+              ? gzip
+              : identity;
+        const headers: Record<string, string> = {
+          "content-type": type,
+          "content-length": String(body.byteLength),
+          "cache-control": IMMUTABLE_CACHE,
+          vary: "accept-encoding",
+          "x-content-type-options": "nosniff",
+        };
+        if (encoding !== null) headers["content-encoding"] = encoding;
+        return new Response(method === "HEAD" ? null : new Uint8Array(body), {
+          status: 200,
+          headers,
+        });
+      };
+    bb.http.route("GET", `/c/${name}`, serveChunk("GET"), { auth: "local" });
+    bb.http.route("HEAD", `/c/${name}`, serveChunk("HEAD"), { auth: "local" });
+  }
 }
 
 const TABS_KEY = "open-tabs";
@@ -383,6 +507,8 @@ function isLiveStatus(status: string): boolean {
 }
 
 export default async function plugin(bb: BbPluginApi) {
+  await registerChunkRoutes(bb);
+
   const settings = bb.settings.define({
     fontSize: {
       type: "select",
@@ -398,14 +524,32 @@ export default async function plugin(bb: BbPluginApi) {
   });
 
   function serveFont(method: "GET" | "HEAD") {
-    return (context: { req: { header: (name: string) => string | undefined } }): Response => {
-      const asset = loadFontAsset();
+    return async (context: {
+      req: {
+        header: (name: string) => string | undefined;
+        query?: (name: string) => string | undefined;
+        url?: string;
+      };
+    }): Promise<Response> => {
+      const asset = await loadFontAsset();
       if (asset === null) {
         return new Response("Font asset not found", { status: 404 });
       }
+      let version = context.req.query?.("v");
+      if (version === undefined && typeof context.req.url === "string") {
+        try {
+          version =
+            new URL(context.req.url, "http://plugin.local").searchParams.get("v") ??
+            undefined;
+        } catch {
+          version = undefined;
+        }
+      }
+      const cacheControl =
+        version === asset.hash ? IMMUTABLE_CACHE : REVALIDATING_CACHE;
       const headers = new Headers({
         "content-type": "font/woff2",
-        "cache-control": FONT_CACHE_CONTROL,
+        "cache-control": cacheControl,
         etag: asset.etag,
         "x-content-type-options": "nosniff",
       });

@@ -597,7 +597,7 @@ describe("floating-terminal server", () => {
     }
   });
 
-  it("serves the bundled Nerd Font WOFF2 over local HTTP with immutable ETag caching", async () => {
+  it("serves the bundled Nerd Font WOFF2 over local HTTP with versioned immutable and ETag caching", async () => {
     const { harness } = await setupServer();
     try {
       const routes = harness.inspection.registrations.httpRoutes;
@@ -616,15 +616,26 @@ describe("floating-terminal server", () => {
         ]),
       );
 
+      // Unversioned request gets revalidating cache headers + ETag.
       const getRes = await harness.behavior.fetchHttp("GET", "/fonts/nerd-symbols.woff2");
       expect(getRes.status).toBe(200);
       expect(getRes.headers.get("content-type")).toBe("font/woff2");
       expect(getRes.headers.get("cache-control")).toBe(
-        "public, max-age=31536000, immutable",
+        "public, max-age=86400, stale-while-revalidate=604800",
       );
       expect(getRes.headers.get("x-content-type-options")).toBe("nosniff");
       const etag = getRes.headers.get("etag");
       expect(etag).toMatch(/^"[0-9a-f]{16}"$/);
+
+      const hash = etag!.slice(1, 9);
+      const versionedRes = await harness.behavior.fetchHttp(
+        "GET",
+        `/fonts/nerd-symbols.woff2?v=${hash}`,
+      );
+      expect(versionedRes.status).toBe(200);
+      expect(versionedRes.headers.get("cache-control")).toBe(
+        "public, max-age=31536000, immutable",
+      );
 
       const bytes = new Uint8Array(await getRes.arrayBuffer());
       expect(bytes.byteLength).toBeGreaterThan(100_000);
@@ -636,9 +647,12 @@ describe("floating-terminal server", () => {
       );
       expect(headRoute).toBeDefined();
       const headRes = await headRoute!.handler({
-        req: { header: () => undefined },
+        req: { header: () => undefined, query: (k: string) => (k === "v" ? hash : undefined) },
       } as never);
       expect(headRes.status).toBe(200);
+      expect(headRes.headers.get("cache-control")).toBe(
+        "public, max-age=31536000, immutable",
+      );
       expect(headRes.headers.get("content-length")).toBe(String(bytes.byteLength));
       expect((await headRes.arrayBuffer()).byteLength).toBe(0);
 
@@ -663,10 +677,20 @@ describe("floating-terminal server", () => {
         /^@xterm\//,
         /^@radix-ui\//,
         /^@testing-library\//,
-        /^(cmdk|vaul|sonner|class-variance-authority|clsx|tailwind-merge|playwright|vitest\/config)$/,
+        /^(cmdk|vaul|sonner|class-variance-authority|clsx|tailwind-merge|playwright|rolldown|vitest\/config)$/,
       ],
     });
     expect(scan.privateDependencies).toEqual([]);
-    expect(scan.violations).toEqual([]);
+    // Allow only the single intentional computed import that loads our prebuilt
+    // HTTP lazy chunk from /c/<file>; every other dynamic or private import fails.
+    const unexpected = scan.violations.filter(
+      (v) =>
+        !(
+          v.file === "lib/pump-chunk.ts" &&
+          v.reason === "dynamic-specifier" &&
+          v.specifier.includes("pumpChunkUrl()")
+        ),
+    );
+    expect(unexpected).toEqual([]);
   });
 });

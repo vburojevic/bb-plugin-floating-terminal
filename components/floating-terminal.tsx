@@ -53,6 +53,7 @@ import { RESIZE_EDGES } from "@/lib/frame";
 import { copyText } from "@/lib/host";
 import { resolvedPluginId } from "@/lib/portal-scope";
 import { clampFontSize, loadFontOverride, saveFontOverride } from "@/lib/prefs";
+import { preloadPumpModule } from "@/lib/pump-chunk";
 import type { TerminalPump } from "@/lib/pump";
 import {
   arrowSequence,
@@ -419,7 +420,10 @@ export function FloatingTerminal() {
   // ----------------------------------------------------------------- init
 
   useEffect(() => {
-    if (open) setMounted(true);
+    if (open) {
+      preloadPumpModule();
+      setMounted(true);
+    }
   }, [open]);
 
   // A freshly inserted element has no previous value to transition from, so
