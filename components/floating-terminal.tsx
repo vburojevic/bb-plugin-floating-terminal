@@ -690,18 +690,17 @@ export function FloatingTerminal() {
     toast.success("Copied the whole scrollback");
   }, [activePump]);
 
-  const pasteFromClipboard = useCallback(() => {
+  const pasteFromClipboard = useCallback(async () => {
     const pump = activePump();
     if (pump === null) return;
-    void navigator.clipboard
-      ?.readText()
-      .then((text) => {
-        if (text !== "") pump.paste(text);
-        pump.focus();
-      })
-      .catch(() => {
-        toast.error("Clipboard is not available here.");
-      });
+    try {
+      const text = await navigator.clipboard.readText();
+      if (!windowController.isOpen() || activePump() !== pump) return;
+      if (text !== "") pump.paste(text);
+      pump.focus();
+    } catch {
+      toast.error("Clipboard is not available here.");
+    }
   }, [activePump]);
 
   const clearActive = useCallback(() => {
@@ -996,6 +995,7 @@ export function FloatingTerminal() {
                 onTitle={onTitle}
                 onCtrlArmed={onCtrlArmed}
                 onFindRequested={openFind}
+                onPasteRequested={pasteFromClipboard}
                 onScrollState={onScrollState}
                 onSearchResults={onSearchResults}
                 onActivity={onActivity}
