@@ -139,6 +139,8 @@ export interface PumpOptions {
   onCtrlArmed?: (armed: boolean) => void;
   /** Cmd/Ctrl+F landed in the terminal; the window should open its find bar. */
   onFindRequested?: () => void;
+  /** Plain Ctrl+V landed in xterm on macOS; read the client clipboard. */
+  onPasteRequested?: () => void;
   /**
    * Whether the view sits at the newest output, and whether output has landed
    * below it since it was parked. Drives the jump-to-latest pill.
@@ -380,6 +382,16 @@ export class TerminalPump {
       const key = event.key.toLowerCase();
       if ((event.metaKey || event.ctrlKey) && !event.altKey && key === "f") {
         this.options.onFindRequested?.();
+        return false;
+      }
+      if (
+        key === "v" &&
+        event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey &&
+        navigator.platform.startsWith("Mac") &&
+        this.options.onPasteRequested !== undefined
+      ) {
+        event.preventDefault();
+        if (!event.repeat) this.options.onPasteRequested();
         return false;
       }
       // Cmd/Ctrl+C must stay SIGINT unless there is something to copy.

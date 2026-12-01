@@ -39,6 +39,7 @@ export interface TerminalViewProps {
   onCtrlArmed: (armed: boolean) => void;
   /** Cmd/Ctrl+F landed inside this terminal. */
   onFindRequested: () => void;
+  onPasteRequested: () => void;
   /** This tab's viewport reached, or left, the newest output. */
   onScrollState: (terminalId: string, atBottom: boolean, newOutput: boolean) => void;
   /** Live match counts for a search in this tab; null once cleared. */
@@ -107,6 +108,7 @@ export function TerminalView({
           onTitle: (title) => h().onTitle(terminalId, title),
           onCtrlArmed: (armed) => h().onCtrlArmed(armed),
           onFindRequested: () => h().onFindRequested(),
+          onPasteRequested: () => h().onPasteRequested(),
           onScrollState: (bottom, newOutput) =>
             h().onScrollState(terminalId, bottom, newOutput),
           onSearchResults: (results) => h().onSearchResults(terminalId, results),
@@ -120,6 +122,8 @@ export function TerminalView({
         });
         pump = created;
         pumpRef.current = created;
+        // The mode effect can run before the lazy pump exists.
+        created.setMode(latest.mode);
         onPumpReady(terminalId, created);
         if (latest.mode === "active" && !suppressAutoFocusRef.current) {
           created.focus();

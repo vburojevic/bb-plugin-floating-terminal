@@ -35,11 +35,12 @@ describe("TerminalView chunk load retry", () => {
     let pumpConstructed = 0;
     let disposed = 0;
     let focused = 0;
+    const setMode = vi.fn();
     class FakePump {
       constructor() {
         pumpConstructed += 1;
       }
-      setMode() {}
+      setMode = setMode;
       focus() {
         focused += 1;
       }
@@ -75,6 +76,7 @@ describe("TerminalView chunk load retry", () => {
           onTitle={() => {}}
           onCtrlArmed={() => {}}
           onFindRequested={() => {}}
+          onPasteRequested={() => {}}
           onScrollState={() => {}}
           onSearchResults={() => {}}
           onActivity={() => {}}
@@ -113,6 +115,7 @@ describe("TerminalView chunk load retry", () => {
     expect(container!.querySelector('[role="alert"]')).toBeNull();
     expect(loadCount).toBe(2);
     expect(pumpConstructed).toBe(1);
+    expect(setMode).toHaveBeenCalledWith("active");
     expect(focused).toBe(1);
     expect(onPumpReady).toHaveBeenCalledTimes(1);
     expect(disposed).toBe(0);
