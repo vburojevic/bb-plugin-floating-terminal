@@ -29,6 +29,83 @@ afterEach(async () => {
   setPumpModuleLoader(null);
 });
 
+describe("TerminalView first load", () => {
+  it("starts the pump in the window's mode when the chunk lands after the first render", async () => {
+    // A pump starts paused, like the real one, and only connects or polls
+    // once something moves it out of paused.
+    const modeAtStart: string[] = [];
+    class FakePump {
+      mode = "paused";
+      setMode(mode: string) {
+        this.mode = mode;
+      }
+      focus() {}
+      fit() {}
+      start() {
+        modeAtStart.push(this.mode);
+      }
+      setFontSize() {}
+      refreshTheme() {}
+      dispose() {}
+    }
+    let resolveChunk: (module: typeof import("./pump")) => void = () => {};
+    setPumpModuleLoader(
+      () =>
+        new Promise((resolve) => {
+          resolveChunk = resolve;
+        }),
+    );
+    const raf = vi
+      .spyOn(window, "requestAnimationFrame")
+      .mockImplementation((callback) => {
+        callback(0);
+        return 1;
+      });
+
+    try {
+      // The window opens on this tab: mode is already "active" on the first
+      // render, and the mode effect runs before the chunk has loaded.
+      await act(async () => {
+        root!.render(
+          <TerminalView
+            rpc={{} as never}
+            terminalId="term_1"
+            mode="active"
+            fontSize={13}
+            theme={null}
+            fitVersion={0}
+            onStatus={() => {}}
+            onTitle={() => {}}
+            onCtrlArmed={() => {}}
+            onFindRequested={() => {}}
+            onScrollState={() => {}}
+            onSearchResults={() => {}}
+            onActivity={() => {}}
+            onSelection={() => {}}
+            onContextMenu={() => false}
+            onRequestRestart={() => {}}
+            onToggleRequested={() => {}}
+            onNewHereRequested={() => {}}
+            copyText={() => {}}
+            onPumpReady={() => {}}
+            onPumpGone={() => {}}
+          />,
+        );
+      });
+
+      await act(async () => {
+        resolveChunk({ TerminalPump: FakePump } as unknown as typeof import("./pump"));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(modeAtStart).toEqual(["active"]);
+    } finally {
+      raf.mockRestore();
+    }
+  });
+});
+
 describe("TerminalView chunk load retry", () => {
   it("shows an inline Retry button after a transient chunk load failure and recovers without remounting", async () => {
     let loadCount = 0;
@@ -76,7 +153,6 @@ describe("TerminalView chunk load retry", () => {
           onTitle={() => {}}
           onCtrlArmed={() => {}}
           onFindRequested={() => {}}
-          onPasteRequested={() => {}}
           onScrollState={() => {}}
           onSearchResults={() => {}}
           onActivity={() => {}}

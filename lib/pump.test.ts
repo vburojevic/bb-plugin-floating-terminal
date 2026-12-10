@@ -34,8 +34,6 @@ const mocks = vi.hoisted(() => {
     resetCount = 0;
     disposed = false;
     loadedAddons: unknown[] = [];
-    selection = "";
-    keyHandler: (event: KeyboardEvent) => boolean = () => true;
 
     constructor(options: Record<string, unknown>) {
       this.options = { ...options };
@@ -86,10 +84,10 @@ const mocks = vi.hoisted(() => {
     blur() {}
     paste() {}
     hasSelection() {
-      return this.selection !== "";
+      return false;
     }
     getSelection() {
-      return this.selection;
+      return "";
     }
     clearSelection() {}
     selectAll() {}
@@ -114,9 +112,7 @@ const mocks = vi.hoisted(() => {
     onResize() {
       return { dispose: () => {} };
     }
-    attachCustomKeyEventHandler(handler: (event: KeyboardEvent) => boolean) {
-      this.keyHandler = handler;
-    }
+    attachCustomKeyEventHandler() {}
     dispose() {
       this.disposed = true;
     }
@@ -272,69 +268,6 @@ afterEach(() => {
 });
 
 describe("TerminalPump", () => {
-  it("pastes on plain Ctrl+V on Mac and preserves native paste and terminal interrupt", () => {
-    const platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
-    const pasteFromClipboard = vi.fn();
-    const copyText = vi.fn();
-    const pump = new TerminalPump({
-      container: document.createElement("div"),
-      rpc: makeRpc(),
-      terminalId: "t1",
-      fontSize: 13,
-      onStatus: vi.fn(),
-      onRequestRestart: vi.fn(),
-      onToggleRequested: vi.fn(),
-      copyText,
-      onPasteRequested: pasteFromClipboard,
-    });
-    try {
-      const terminal = mocks.terminals[0]!;
-      const key = (key: string, modifiers: KeyboardEventInit) =>
-        new KeyboardEvent("keydown", { key, cancelable: true, ...modifiers });
-      const paste = key("v", { ctrlKey: true });
-      expect(terminal.keyHandler(paste)).toBe(false);
-      expect(paste.defaultPrevented).toBe(true);
-      expect(pasteFromClipboard).toHaveBeenCalledTimes(1);
-      expect(terminal.keyHandler(key("v", { ctrlKey: true, repeat: true }))).toBe(false);
-      expect(terminal.keyHandler(key("v", { metaKey: true }))).toBe(true);
-      expect(terminal.keyHandler(key("v", { ctrlKey: true, shiftKey: true }))).toBe(true);
-      expect(terminal.keyHandler(key("v", { ctrlKey: true, altKey: true }))).toBe(true);
-      expect(pasteFromClipboard).toHaveBeenCalledTimes(1);
-
-      expect(terminal.keyHandler(key("c", { ctrlKey: true }))).toBe(true);
-      terminal.selection = "remote output";
-      expect(terminal.keyHandler(key("c", { ctrlKey: true }))).toBe(false);
-      expect(copyText).toHaveBeenCalledWith("remote output");
-    } finally {
-      platform.mockRestore();
-      pump.dispose();
-    }
-  });
-
-  it("passes Ctrl+V through on Linux", () => {
-    const platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
-    const onPasteRequested = vi.fn();
-    const pump = new TerminalPump({
-      container: document.createElement("div"),
-      rpc: makeRpc(),
-      terminalId: "t1",
-      fontSize: 13,
-      onStatus: vi.fn(),
-      onRequestRestart: vi.fn(),
-      onToggleRequested: vi.fn(),
-      onPasteRequested,
-    });
-    try {
-      const press = new KeyboardEvent("keydown", { key: "v", ctrlKey: true, cancelable: true });
-      expect(mocks.terminals[0]!.keyHandler(press)).toBe(true);
-      expect(press.defaultPrevented).toBe(false);
-      expect(onPasteRequested).not.toHaveBeenCalled();
-    } finally {
-      platform.mockRestore();
-      pump.dispose();
-    }
-  });
-
   it("attaches WebglAddon only while active, detaches on background/paused, and recovers after context loss", () => {
     const container = document.createElement("div");
     const rpc = makeRpc();

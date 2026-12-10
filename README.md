@@ -144,10 +144,6 @@ where there is no scrollback to lose.
 
 Copy, paste, select all, find, clear. bb's desktop app shows no context menu of
 its own, so before this a right-click in the terminal did nothing at all.
-On macOS, both <kbd>⌘V</kbd> and <kbd>Ctrl</kbd>+<kbd>V</kbd> paste from the
-Mac's clipboard, even when the shell is on another machine.
-<kbd>Ctrl</kbd>+<kbd>C</kbd> copies a selection and interrupts the shell when
-nothing is selected.
 
 </td>
 </tr>
