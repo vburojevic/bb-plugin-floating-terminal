@@ -120,6 +120,9 @@ export function TerminalView({
         });
         pump = created;
         pumpRef.current = created;
+        // The mode effect below ran while the chunk was loading and found no
+        // pump. A pump starts paused, so without this it never connects.
+        created.setMode(latest.mode);
         onPumpReady(terminalId, created);
         if (latest.mode === "active" && !suppressAutoFocusRef.current) {
           created.focus();
