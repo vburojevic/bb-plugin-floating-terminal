@@ -254,10 +254,14 @@ else skip("directory list scrolls by touch", "list fits, nothing to scroll");
 // where everything inside it paints.
 const beforeIds = new Set(sessions().map((s) => s.id));
 const beforeCount = beforeIds.size;
-if (hadShells) {
+/** Press + and report what is painted on top at the middle of what it opened. */
+const plusMenuStack = async () => {
   await term.getByRole("button", { name: "New shell" }).click();
-  await wait(900);
-  const stack = await page.evaluate(() => {
+  const layer = page.locator("[data-radix-popper-content-wrapper], [data-vaul-drawer]").first();
+  if (!(await until(async () => (await layer.count()) > 0, 5000, 100))) return null;
+  // Measure the menu where it comes to rest, not mid-entrance.
+  await until(() => layer.evaluate((el) => el.getAnimations({ subtree: true }).every((a) => a.playState !== "running")), 5000, 100);
+  return page.evaluate(() => {
     const w = document.querySelector('[aria-label="Floating terminal"]');
     const layer = document.querySelector("[data-radix-popper-content-wrapper]") ??
       document.querySelector("[data-vaul-drawer]");
@@ -274,6 +278,9 @@ if (hadShells) {
       detail: `on top: ${where} (${top?.tagName.toLowerCase()}); layer z=${getComputedStyle(layer).zIndex}, window z=${getComputedStyle(w).zIndex}`,
     };
   });
+};
+if (hadShells) {
+  const stack = await plusMenuStack();
   check("the + menu paints above the window", stack?.onTop === true, stack?.detail ?? "no menu opened");
 } else {
   skip("the + menu paints above the window", "covered by the empty-state picker");
@@ -284,6 +291,17 @@ const opened = await until(
 );
 check("opening a directory starts a shell", opened, `${sessions().length - beforeCount} new session(s)`);
 const mine = (await tabIds()).find((tab) => !preexisting.has(tab));
+
+// With a shell open, + is a Radix menu rather than the empty-state picker, and
+// on a tablet or a desktop it lands on top of the window it came from: it
+// opened behind it until its wrapper carried the overlay layer (phones get a
+// drawer, checked above when shells were already open).
+if (!hadShells && !compact) {
+  const stack = await plusMenuStack();
+  check("with a shell open, the + menu paints above the window", stack?.onTop === true, stack?.detail ?? "no menu opened");
+  await page.keyboard.press("Escape");
+  await until(async () => (await page.locator("[data-radix-popper-content-wrapper]").count()) === 0, 5000, 100);
+}
 
 // ------------------------------------------------------------ 5. key bar
 // Only in sheet mode: a window-mode viewport has a real keyboard with all of

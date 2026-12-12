@@ -2,6 +2,7 @@ import * as React from "react";
 import * as TooltipPrimitive from "@radix-ui/react-tooltip";
 
 import { cn } from "../../lib/utils";
+import { overlayLayerStyle } from "../../lib/overlay-layer";
 import { usePortalScopeProps } from "../../lib/portal-scope";
 
 const TooltipProvider = TooltipPrimitive.Provider;
@@ -36,6 +37,7 @@ const TooltipContent = React.forwardRef<
           className,
         )}
         {...props}
+        style={overlayLayerStyle(props.style)}
       />
     </TooltipPrimitive.Portal>
   );

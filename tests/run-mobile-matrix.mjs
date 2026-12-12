@@ -1,6 +1,7 @@
 // Run the mobile pass across the form factors that actually change behaviour:
-// the narrowest phone in common use, a tall Android, the iOS engine, and a
-// tablet — which is over the compact breakpoint and must stay a window.
+// the narrowest phone in common use, a tall Android, the iOS engine, a tablet
+// (over the compact breakpoint, so it must stay a window) and a desktop, where
+// + opens a menu over the window rather than a drawer.
 import { spawnSync } from "node:child_process";
 
 const MATRIX = [
@@ -9,6 +10,7 @@ const MATRIX = [
   ["chromium", "Pixel 7"],
   ["webkit", "iPhone 14 Pro"],
   ["chromium", "iPad Pro 11"],
+  ["chromium", "Desktop Chrome"],
 ];
 
 // Each device starts from the shells that were open before the matrix, and
