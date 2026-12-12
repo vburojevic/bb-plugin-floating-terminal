@@ -23,7 +23,7 @@
 //   * The pump polls, and against a remote host it can be seconds behind the
 //     pty. Wait for the scrollback to exist rather than sleeping and hoping.
 import { chromium, webkit, devices } from "playwright";
-import { execSync } from "node:child_process";
+import { execFileSync, execSync } from "node:child_process";
 
 const ENGINE = process.argv[2] ?? "chromium";
 const DEVICE = process.argv[3] ?? "iPhone 14 Pro";
@@ -39,6 +39,15 @@ const check = (n, ok, d = "") => (ok ? pass(n, d) : fail(n, d));
 // pointed at the bb the browser drives: otherwise it types into, and counts
 // the shells of, a different bb.
 const sh = (c) => execSync(c, { encoding: "utf8", env: { ...process.env, BB_SERVER_URL: APP } }).trim();
+/** Raw bytes into a shell, with no shell in between. `$'\003'` is bash-only:
+ *  under dash, Debian's and Ubuntu's /bin/sh, the terminal got the text $\003. */
+const sendBytes = (id, bytes) =>
+  execFileSync("bb", ["terminal", "send", id, "--stdin"], {
+    input: bytes,
+    encoding: "utf8",
+    env: { ...process.env, BB_SERVER_URL: APP },
+  });
+const CTRL_C = "\x03";
 /** Bytes the pty has emitted since `seq`; a pager redrawing is the only signal
  *  that a swipe reached it, since input does not stamp the session record. */
 const outputSince = (id, seq) => {
@@ -237,8 +246,12 @@ else skip("directory list scrolls by touch", "list fits, nothing to scroll");
 // ------------------------------------------- 4. the + menu, and a shell
 // Every overlay the window opens has to paint above it. They used to sit at
 // z-50 under a z-55 window, so + opened its menu (or, on a phone, its drawer)
-// invisibly behind the window — and hit-testing cannot catch that, because a
-// modal menu turns pointer-events off on everything else.
+// invisibly behind the window. A modal menu turns pointer-events off on
+// everything else, so the hit test below turns them back on for the one
+// question it asks: what is painted on top at the middle of the menu. Comparing
+// z-index numbers instead read "auto" (NaN) off Radix's positioning wrapper,
+// which, being position: fixed, is a stacking context of its own and decides
+// where everything inside it paints.
 const beforeIds = new Set(sessions().map((s) => s.id));
 const beforeCount = beforeIds.size;
 if (hadShells) {
@@ -248,10 +261,20 @@ if (hadShells) {
     const w = document.querySelector('[aria-label="Floating terminal"]');
     const layer = document.querySelector("[data-radix-popper-content-wrapper]") ??
       document.querySelector("[data-vaul-drawer]");
-    return { window: Number(getComputedStyle(w).zIndex), layer: layer ? Number(getComputedStyle(layer).zIndex) : null };
+    if (!layer) return null;
+    const r = layer.getBoundingClientRect();
+    const probe = document.createElement("style");
+    probe.textContent = "* { pointer-events: auto !important; }";
+    document.head.append(probe);
+    const top = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+    probe.remove();
+    const where = !top ? "nothing" : layer.contains(top) ? "the menu" : w.contains(top) ? "the window" : "bb";
+    return {
+      onTop: layer.contains(top),
+      detail: `on top: ${where} (${top?.tagName.toLowerCase()}); layer z=${getComputedStyle(layer).zIndex}, window z=${getComputedStyle(w).zIndex}`,
+    };
   });
-  check("the + menu paints above the window", stack.layer !== null && stack.layer > stack.window,
-    `menu z=${stack.layer}, window z=${stack.window}`);
+  check("the + menu paints above the window", stack?.onTop === true, stack?.detail ?? "no menu opened");
 } else {
   skip("the + menu paints above the window", "covered by the empty-state picker");
 }
@@ -354,7 +377,7 @@ if (cdp) {
 
 // ------------------------------------------- 10. alt buffer (less/vim)
 if (cdp && id) {
-  sh(`bb terminal send ${id} --text $'\\003'`);
+  sendBytes(id, CTRL_C);
   await wait(600);
   sh(`bb terminal send ${id} --text 'seq 1 400 | less' --enter`);
   await wait(3000);
@@ -367,7 +390,7 @@ if (cdp && id) {
   check("swipe scrolls the alternate screen", redraw.bytes > 0, `pager redrew ${redraw.bytes} bytes`);
   sh(`bb terminal send ${id} --text 'q'`);
   await wait(800);
-  sh(`bb terminal send ${id} --text $'\\003'`);
+  sendBytes(id, CTRL_C);
   await wait(400);
 } else skip("swipe scrolls the alternate screen", "needs CDP");
 
@@ -414,6 +437,17 @@ if (compact) {
 } else skip("sheet shrinks for the keyboard", "window mode");
 
 // --------------------------------------------- 13. persistence + dismiss
+/** Open, and its entrance transition finished: the window a person can use.
+ *  The tabs stay mounted while the window is hidden, so "the tab is there" is
+ *  true before the window is back. While data-state still reads "closed" the
+ *  window has pointer-events: none, and the forced close click this replaced
+ *  could land on whatever was underneath: the close missed and the shell
+ *  outlived the run. */
+const settledOpen = () =>
+  until(async () =>
+    (await term.getAttribute("data-state")) === "open" &&
+    (await term.evaluate((el) => el.getAnimations().every((a) => a.playState !== "running"))),
+  10000, 100);
 if (compact) {
   const bd = page.locator(".bb-ft-backdrop");
   const box = await term.boundingBox();
@@ -423,24 +457,28 @@ if (compact) {
   check("tapping the backdrop hides the sheet", hidden === "closed", hidden);
   await page.keyboard.down("Control"); await page.keyboard.press("`"); await page.keyboard.up("Control");
   check("reopening restores the running shell",
-    await until(async () => (await tabIds()).includes(mine), 10000));
+    (await settledOpen()) && (await until(async () => (await tabIds()).includes(mine), 10000)));
 } else {
   skip("tapping the backdrop hides the sheet", "window mode");
   check("reopening restores the running shell", (await tabIds()).includes(mine));
 }
 
 // -------------------------------------------------------- 14. close down
-// Only the tab this run opened.
-await term.locator(`[data-tab-id="${mine}"]`).getByRole("button", { name: /^Close / }).click({ force: true });
-await wait(1500);
+// Only the tab this run opened. Not a forced click: Playwright waits until the
+// button is stable and is what a tap there would hit, so a click that cannot
+// land fails here rather than leaking the shell.
+await settledOpen();
+const closed = await term.locator(`[data-tab-id="${mine}"]`).getByRole("button", { name: /^Close / })
+  .click({ timeout: 10000 }).then(() => true, () => false);
+if (!closed) fail("close button takes the click", `tab ${mine}`);
 if (hadShells) {
   check("closing our tab leaves the others", await until(async () => {
     const left = await tabIds();
     return !left.includes(mine) && [...preexisting].every((tab) => left.includes(tab));
   }, 8000));
 } else {
-  await wait(1200);
-  check("closing the last tab returns the picker", (await term.locator("[cmdk-list]").count()) === 1);
+  check("closing the last tab returns the picker", await until(async () =>
+    !(await tabIds()).includes(mine) && (await term.locator("[cmdk-list]").count()) === 1, 10000));
 }
 
 // Closing is an RPC to the host that owns the pty, and against a remote one it
