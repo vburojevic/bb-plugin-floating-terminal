@@ -1,0 +1,78 @@
+# Runs the mobile pass (`npm run test:mobile`: four phones and a tablet, in
+# Chromium and WebKit) against a real bb. That bb is a throwaway started on
+# the runner from bb-app, bb's public npm package, with its own data folder
+# and ports; it goes away with the runner. No secrets. Not a required check.
+name: Mobile
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mobile-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # bb-app version the dev bb runs; latest is what people install.
+  BB_APP_VERSION: latest
+  BB_DATA_DIR: /tmp/bb-dev/data
+  BB_SERVER_URL: http://127.0.0.1:47286
+  BB_HOST_DAEMON_PORT: "47287"
+  # The test drives this bb, and points its own `bb` commands at it too.
+  BB_APP_URL: http://127.0.0.1:47286
+  MOBILE_ARTIFACTS_DIR: /tmp/bb-dev/screenshots
+
+jobs:
+  mobile:
+    name: Mobile (Playwright)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: npm
+      - name: Install
+        run: npm ci
+      - name: Install bb
+        run: npm install --global "bb-app@${BB_APP_VERSION}" --no-audit --no-fund && bb --version
+      - name: Install Playwright browsers
+        run: |
+          npx playwright install --with-deps chromium webkit
+          # WebKit runs headed, so it needs a display: xvfb-run, which needs xauth.
+          command -v xauth >/dev/null || sudo apt-get install -y --no-install-recommends xauth
+      - name: Start a throwaway bb
+        run: |
+          mkdir -p "$BB_DATA_DIR" "$MOBILE_ARTIFACTS_DIR"
+          nohup bb-app --data-dir "$BB_DATA_DIR" --server-port 47286 --host-daemon-port 47287 --no-in-app-updates \
+            > /tmp/bb-dev/bb-app.log 2>&1 &
+          # Ready once this runner shows up as a connected machine.
+          for _ in $(seq 1 90); do
+            if bb machine list --json 2>/dev/null | grep -q '"status": "connected"'; then break; fi
+            sleep 2
+          done
+          cat /tmp/bb-dev/bb-app.log
+          bb machine list
+      - name: Install the plugin into it
+        run: bb plugin install "$GITHUB_WORKSPACE" --yes
+      - name: Mobile test
+        run: xvfb-run -a npm run test:mobile
+      - name: Stop bb
+        if: always()
+        run: bb-app stop --data-dir "$BB_DATA_DIR" || true
+      - name: Upload screenshots and bb logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: mobile-failure
+          path: |
+            /tmp/bb-dev/screenshots
+            /tmp/bb-dev/bb-app.log
+            /tmp/bb-dev/data/logs
+          if-no-files-found: ignore
+          retention-days: 7
