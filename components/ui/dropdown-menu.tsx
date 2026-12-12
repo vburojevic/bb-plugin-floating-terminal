@@ -2,6 +2,7 @@ import * as React from "react";
 import * as DropdownMenuPrimitive from "@radix-ui/react-dropdown-menu";
 
 import { cn } from "../../lib/utils";
+import { overlayLayerStyle } from "../../lib/overlay-layer";
 import { usePortalScopeProps } from "../../lib/portal-scope";
 import { COARSE_POINTER_CHECK_SLOT_CLASS } from "./coarse-pointer-sizing.js";
 import {
@@ -208,6 +209,7 @@ const DropdownMenuContent = React.forwardRef<
             className,
           )}
           {...props}
+          style={overlayLayerStyle(props.style)}
         >
           <MenuHoverProvider>{children}</MenuHoverProvider>
         </DropdownMenuPrimitive.Content>
@@ -654,6 +656,7 @@ const DropdownMenuSubContent = React.forwardRef<
       className,
     )}
     {...props}
+    style={overlayLayerStyle(props.style)}
   />
 ));
 DropdownMenuSubContent.displayName =
