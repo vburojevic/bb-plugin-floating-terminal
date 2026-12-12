@@ -450,6 +450,12 @@ check("no shells left behind", await until(() => sessions().length === beforeCou
   `${sessions().length} sessions`);
 check("no page errors", errors.length === 0, errors.slice(0, 2).join(" | "));
 
+// CI sets MOBILE_ARTIFACTS_DIR and uploads what lands there when a run fails.
+if (process.env.MOBILE_ARTIFACTS_DIR && results.some((r) => r.s === "FAIL")) {
+  const name = `${ENGINE}-${DEVICE.replace(/\W+/g, "")}.png`;
+  await page.screenshot({ path: `${process.env.MOBILE_ARTIFACTS_DIR}/${name}` }).catch(() => {});
+}
+
 await browser.close();
 
 const width = Math.max(...results.map((r) => r.n.length));
