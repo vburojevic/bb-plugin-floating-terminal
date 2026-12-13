@@ -90,6 +90,11 @@ export const windowController = {
     };
   },
 
+  /** Forget queued commands: the window they were for could not load. */
+  dropPending(): void {
+    pending.length = 0;
+  },
+
   /** Cheap, synchronous state for palette `isAvailable` checks. */
   hasTabs: (): boolean => tabCount > 0,
   hasMultipleTabs: (): boolean => tabCount > 1,
