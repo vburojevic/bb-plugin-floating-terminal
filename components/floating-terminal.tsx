@@ -5,10 +5,10 @@
 // tracking, and scrollback search to dedicated hooks, and rendering the tab
 // bar, one TerminalView per open tab, and a teaching empty state.
 //
-// This module is a separate chunk: app.tsx fetches it after bb's startup has
-// settled, so it stays off bb's boot path, and renders it on the first open.
-// From then on it stays mounted even while hidden, which is what keeps every
-// tab's scrollback alive.
+// This module is a separate chunk: app.tsx mounts it after bb's startup has
+// settled (or on an earlier first open), so it stays off bb's boot path.
+// Nothing renders until the window is first opened; from then on it stays
+// mounted even while hidden, which is what keeps every tab's scrollback alive.
 // Show/hide is a CSS transition driven by data-state.
 //
 // The element tree is two boxes on purpose. The outer one is positioned and

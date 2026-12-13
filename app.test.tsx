@@ -49,7 +49,7 @@ function pressChord(shiftKey = false): KeyboardEvent {
 
 describe("floating-terminal app entry", () => {
   // First, while nothing in this file has imported the window chunk yet.
-  it("fetches the window chunk once startup settles, without rendering it", async () => {
+  it("mounts the window chunk, closed, once startup settles", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const captured = await loadPluginApp(() => import("./app"));
     const mounted = await mountPluginContentScripts(captured, {
@@ -62,7 +62,8 @@ describe("floating-terminal app entry", () => {
       vi.useRealTimers();
       await settle();
       expect(windowRenders.imported).toBe(1);
-      expect(windowRenders.count).toBe(0);
+      expect(windowRenders.count).toBeGreaterThan(0);
+      expect(windowController.isOpen()).toBe(false);
     } finally {
       vi.useRealTimers();
       await mounted.lifecycle.dispose();
@@ -154,7 +155,7 @@ describe("floating-terminal app entry", () => {
     }
   });
 
-  it("does not render the window until it is first opened", async () => {
+  it("keeps the window off the boot path until it is opened", async () => {
     const captured = await loadPluginApp(() => import("./app"));
     const mounted = await mountPluginContentScripts(captured, {
       pluginId: "floating-terminal",

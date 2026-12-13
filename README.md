@@ -517,7 +517,7 @@ React, `react-dom/client`, the radix portal primitives, `sonner`, `vaul`,
 `clsx`, `tailwind-merge`, `class-variance-authority`, and bb's built-in icon
 pack are provided by the bb app at runtime and never bundled; xterm and `cmdk`
 bundle from `node_modules`. bb's boot only loads the small `app.tsx` entry:
-the window's React UI is a `dist/chunks/` chunk fetched once bb's startup has
+the window's React UI is a `dist/chunks/` chunk loaded once bb's startup has
 settled, and xterm is a `dist/lazy/` chunk fetched on the first open. Ship
 `dist/` so consumers never need npm.
 
