@@ -5,6 +5,8 @@
 // tracking, and scrollback search to dedicated hooks, and rendering the tab
 // bar, one TerminalView per open tab, and a teaching empty state.
 //
+// This module is a separate chunk: app.tsx mounts it after bb's startup has
+// settled (or on an earlier first open), so it stays off bb's boot path.
 // Nothing renders until the window is first opened; from then on it stays
 // mounted even while hidden, which is what keeps every tab's scrollback alive.
 // Show/hide is a CSS transition driven by data-state.
@@ -59,7 +61,6 @@ import {
   arrowSequence,
   isTabCycleKey,
   tabCycleDirection,
-  windowChord,
   type ToolbarKey,
 } from "@/lib/keys";
 import { createRpcClient } from "@/lib/rpc";
@@ -477,22 +478,10 @@ export function FloatingTerminal() {
   const openHereRef = useRef(openHere);
   openHereRef.current = openHere;
 
+  // The Ctrl+` listener lives in app.tsx, so it works before this window's
+  // chunk has loaded; the window only reports the server's preference to it.
   useEffect(() => {
-    if (!shortcutEnabled) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      const chord = windowChord(event);
-      if (chord === null) return;
-      event.preventDefault();
-      if (chord === "toggle") {
-        windowController.toggle();
-      } else {
-        windowController.show();
-        void openHereRef.current(hostContext.get());
-      }
-    };
-    window.addEventListener("keydown", onKeyDown, { capture: true });
-    return () =>
-      window.removeEventListener("keydown", onKeyDown, { capture: true });
+    windowController.setShortcutEnabled(shortcutEnabled);
   }, [shortcutEnabled]);
 
   // --------------------------------------------------------------- render

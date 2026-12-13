@@ -14,4 +14,4 @@ Run real tabbed shells right next to any agent thread without leaving the conver
 
 ## Requirements
 
-Requires bb 0.49 or newer. Uses bb's built-in terminal sessions with no external accounts, keys, or separate services. Source and issues live at [GitHub](https://github.com/vburojevic/bb-plugin-floating-terminal).
+Requires bb 0.51 or newer. Uses bb's built-in terminal sessions with no external accounts, keys, or separate services. Source and issues live at [GitHub](https://github.com/vburojevic/bb-plugin-floating-terminal).

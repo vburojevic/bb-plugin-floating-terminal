@@ -45,6 +45,9 @@ const pending: WindowCommand[] = [];
 
 let tabCount = 0;
 
+/** Ctrl+` and Ctrl+Shift+`; on until the server's prefs say otherwise. */
+let shortcutEnabled = true;
+
 function emit(): void {
   for (const listener of listeners) listener();
 }
@@ -87,11 +90,22 @@ export const windowController = {
     };
   },
 
+  /** Forget queued commands: the window they were for could not load. */
+  dropPending(): void {
+    pending.length = 0;
+  },
+
   /** Cheap, synchronous state for palette `isAvailable` checks. */
   hasTabs: (): boolean => tabCount > 0,
   hasMultipleTabs: (): boolean => tabCount > 1,
   setTabCount(count: number): void {
     tabCount = count;
+  },
+
+  /** Whether the global chords are live; read by the always-loaded listener. */
+  shortcutEnabled: (): boolean => shortcutEnabled,
+  setShortcutEnabled(enabled: boolean): void {
+    shortcutEnabled = enabled;
   },
 
   /** Notify open windows that another client (or reconnect) may have newer tab state. */
