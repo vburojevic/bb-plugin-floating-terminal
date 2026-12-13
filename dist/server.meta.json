@@ -3,7 +3,7 @@
   "sdkVersion": "0.6.255",
   "artifactFormatVersion": 1,
   "pluginId": "floating-terminal",
-  "pluginVersion": "0.8.4",
+  "pluginVersion": "0.9.0",
   "builtWith": {
     "bbVersion": "0.52.0",
     "pluginSdkVersion": "0.6.255"
