@@ -143,11 +143,12 @@ export default definePluginApp((app) => {
           },
           () => {
             mounting = false;
-            // A failed idle mount waits for the open; a failed open stays
-            // closed and says so, and the next open tries again. What it was
-            // opened for (a paste, say) is dropped rather than replayed later.
-            if (!windowController.isOpen()) return;
+            // Whatever the window was opened for (a paste, say) is dropped
+            // rather than replayed by some later open. A failed idle mount
+            // waits for the open; a failed open stays closed and says so, and
+            // the next open tries again.
             windowController.dropPending();
+            if (!windowController.isOpen()) return;
             windowController.hide();
             toast.error("Floating Terminal could not load. Try opening it again.");
           },
