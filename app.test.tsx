@@ -8,16 +8,67 @@ import {
 import { windowController, type WindowCommand } from "./lib/controller";
 
 // Avoid mounting xterm canvas/DOM inside the content-script container test.
-vi.mock("@/components/floating-terminal", () => ({
-  FloatingTerminal: () => null,
-}));
+// The stub counts renders, so tests can see when the window chunk mounted.
+const windowRenders = vi.hoisted(() => ({ count: 0, imported: 0 }));
+vi.mock("@/components/floating-terminal", () => {
+  windowRenders.imported += 1;
+  return {
+    FloatingTerminal: () => {
+      windowRenders.count += 1;
+      return null;
+    },
+  };
+});
 
 afterEach(() => {
   windowController.hide();
+  windowController.setShortcutEnabled(true);
+  windowRenders.count = 0;
   document.body.innerHTML = "";
 });
 
+/** Lets the dynamic import and React's first render settle. */
+async function settle(): Promise<void> {
+  for (let index = 0; index < 5; index += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+}
+
+function pressChord(shiftKey = false): KeyboardEvent {
+  const event = new KeyboardEvent("keydown", {
+    key: shiftKey ? "~" : "`",
+    code: "Backquote",
+    ctrlKey: true,
+    shiftKey,
+    bubbles: true,
+    cancelable: true,
+  });
+  window.dispatchEvent(event);
+  return event;
+}
+
 describe("floating-terminal app entry", () => {
+  // First, while nothing in this file has imported the window chunk yet.
+  it("fetches the window chunk once startup settles, without rendering it", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const captured = await loadPluginApp(() => import("./app"));
+    const mounted = await mountPluginContentScripts(captured, {
+      pluginId: "floating-terminal",
+    });
+    try {
+      vi.advanceTimersByTime(1000);
+      expect(windowRenders.imported).toBe(0);
+      vi.advanceTimersByTime(1500);
+      vi.useRealTimers();
+      await settle();
+      expect(windowRenders.imported).toBe(1);
+      expect(windowRenders.count).toBe(0);
+    } finally {
+      vi.useRealTimers();
+      await mounted.lifecycle.dispose();
+    }
+  });
+
   it("registers the floating window content script, footer button, overlays, and message action", async () => {
     const captured = await loadPluginApp(() => import("./app"));
 
@@ -101,5 +152,58 @@ describe("floating-terminal app entry", () => {
     } finally {
       release();
     }
+  });
+
+  it("does not render the window until it is first opened", async () => {
+    const captured = await loadPluginApp(() => import("./app"));
+    const mounted = await mountPluginContentScripts(captured, {
+      pluginId: "floating-terminal",
+    });
+    try {
+      await settle();
+      expect(windowRenders.count).toBe(0);
+
+      windowController.show();
+      await settle();
+      expect(windowRenders.count).toBeGreaterThan(0);
+    } finally {
+      await mounted.lifecycle.dispose();
+    }
+  });
+
+  it("handles Ctrl+` before the window chunk has loaded, and honors the preference", async () => {
+    const captured = await loadPluginApp(() => import("./app"));
+    const mounted = await mountPluginContentScripts(captured, {
+      pluginId: "floating-terminal",
+    });
+    const received: WindowCommand[] = [];
+    try {
+      expect(pressChord().defaultPrevented).toBe(true);
+      expect(windowController.isOpen()).toBe(true);
+      pressChord();
+      expect(windowController.isOpen()).toBe(false);
+
+      const release = windowController.setHandler((command) => received.push(command));
+      try {
+        pressChord(true);
+        expect(windowController.isOpen()).toBe(true);
+        expect(received).toEqual([
+          { kind: "new-here", context: { projectId: null, threadId: null } },
+        ]);
+      } finally {
+        release();
+      }
+
+      windowController.hide();
+      windowController.setShortcutEnabled(false);
+      expect(pressChord().defaultPrevented).toBe(false);
+      expect(windowController.isOpen()).toBe(false);
+    } finally {
+      await mounted.lifecycle.dispose();
+    }
+    // Disposed: the listener is gone with the content script.
+    windowController.setShortcutEnabled(true);
+    pressChord();
+    expect(windowController.isOpen()).toBe(false);
   });
 });

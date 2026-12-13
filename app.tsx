@@ -15,8 +15,12 @@
 //
 // All of it drives the same external controller, so nothing depends on mount
 // order.
+//
+// The window itself (React UI, menus, the picker) is a separate chunk, fetched
+// once bb's startup has settled and rendered on the first open. bb's boot only
+// pays for this file: the bridges, the commands, and the Ctrl+` listener.
 import { createElement, useEffect, useRef } from "react";
-import { createRoot } from "react-dom/client";
+import { createRoot, type Root } from "react-dom/client";
 import {
   definePluginApp,
   useBbContext,
@@ -27,7 +31,6 @@ import {
   type PluginCommandRegistration,
 } from "@get-bb/plugin-sdk/app";
 import { toast } from "sonner";
-import { FloatingTerminal } from "@/components/floating-terminal";
 import { commandFromSelection, extractCommand } from "@/lib/commands";
 import {
   composerBridge,
@@ -36,7 +39,9 @@ import {
   type ComposerHandle,
   type HostContext,
 } from "@/lib/controller";
+import { windowChord } from "@/lib/keys";
 import { rootScopeAttributes } from "@/lib/portal-scope";
+import { preloadPumpModule } from "@/lib/pump-chunk";
 import "@xterm/xterm/css/xterm.css";
 import "./styles.css";
 
@@ -83,6 +88,40 @@ function RealtimeBridge() {
   return null;
 }
 
+type WindowModule = typeof import("@/components/floating-terminal");
+
+let windowModule: Promise<WindowModule> | null = null;
+
+/** The window chunk, imported once; a failed import is retried next time. */
+function loadWindowModule(): Promise<WindowModule> {
+  if (windowModule !== null) return windowModule;
+  const pending = import("@/components/floating-terminal");
+  windowModule = pending;
+  pending.catch(() => {
+    if (windowModule === pending) windowModule = null;
+  });
+  return pending;
+}
+
+/** After bb's own boot work, then in an idle slot. Returns a cancel. */
+const PREFETCH_DELAY_MS = 2000;
+const PREFETCH_IDLE_TIMEOUT_MS = 3000;
+
+function whenStartupSettles(run: () => void): () => void {
+  let idle: number | null = null;
+  const timer = window.setTimeout(() => {
+    if (typeof window.requestIdleCallback === "function") {
+      idle = window.requestIdleCallback(run, { timeout: PREFETCH_IDLE_TIMEOUT_MS });
+    } else {
+      run();
+    }
+  }, PREFETCH_DELAY_MS);
+  return () => {
+    window.clearTimeout(timer);
+    if (idle !== null) window.cancelIdleCallback(idle);
+  };
+}
+
 function contextOf(command: PluginCommandContext): HostContext {
   return { projectId: command.projectId ?? null, threadId: command.threadId ?? null };
 }
@@ -96,15 +135,68 @@ export default definePluginApp((app) => {
       container.setAttribute("data-bb-plugin-root", scope["data-bb-plugin-root"]);
       container.setAttribute("data-bb-plugin", scope["data-bb-plugin"]);
       document.body.append(container);
-      const root = createRoot(container);
-      root.render(createElement(FloatingTerminal));
+
+      // The window chunk is fetched once bb's startup has settled, the way bb
+      // loads its own lazy surfaces, so it never competes with bb's boot and
+      // is already in memory by the first open. Opening before then loads it
+      // on the spot, alongside the xterm chunk rather than after it. Commands
+      // that arrive first wait in the controller's queue until the window
+      // registers its handler.
+      let root: Root | null = null;
+      let rendering = false;
+      const render = () => {
+        if (rendering || signal.aborted) return;
+        rendering = true;
+        preloadPumpModule();
+        loadWindowModule().then(
+          ({ FloatingTerminal }) => {
+            if (signal.aborted) return;
+            stopWatching();
+            root = createRoot(container);
+            root.render(createElement(FloatingTerminal));
+          },
+          () => {
+            // Leave it closed and let the next open try again.
+            rendering = false;
+            windowController.hide();
+            toast.error("Floating Terminal could not load. Try opening it again.");
+          },
+        );
+      };
+      const stopWatching = windowController.subscribe(() => {
+        if (windowController.isOpen()) render();
+      });
+      if (windowController.isOpen()) render();
+      const cancelPrefetch = whenStartupSettles(() => {
+        void loadWindowModule().catch(() => {
+          // The first open tries again, and says so if that fails too.
+        });
+      });
+
+      // Here rather than in the window, so the chord works before its chunk
+      // has loaded. The window reports the server's on/off preference.
+      window.addEventListener(
+        "keydown",
+        (event) => {
+          if (!windowController.shortcutEnabled()) return;
+          const chord = windowChord(event);
+          if (chord === null) return;
+          event.preventDefault();
+          if (chord === "toggle") windowController.toggle();
+          else windowController.dispatch({ kind: "new-here", context: hostContext.get() });
+        },
+        { capture: true, signal },
+      );
 
       signal.addEventListener(
         "abort",
         () => {
+          stopWatching();
+          cancelPrefetch();
           // Unmount off the current task: React refuses to unmount a root
           // while it is rendering, which is exactly when a reload can land.
-          queueMicrotask(() => root.unmount());
+          const mounted = root;
+          if (mounted !== null) queueMicrotask(() => mounted.unmount());
           container.remove();
         },
         { once: true },

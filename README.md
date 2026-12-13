@@ -4,7 +4,7 @@
 
 <p align="center">
 <a href="https://github.com/vburojevic/bb-plugin-floating-terminal/releases/latest"><img src="https://img.shields.io/github/v/release/vburojevic/bb-plugin-floating-terminal?style=flat-square&label=release&color=57606a" alt="Latest release"></a>
-<img src="https://img.shields.io/badge/bb-0.49%2B-57606a?style=flat-square" alt="Requires bb 0.49 or newer">
+<img src="https://img.shields.io/badge/bb-0.51%2B-57606a?style=flat-square" alt="Requires bb 0.51 or newer">
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-57606a?style=flat-square" alt="MIT license"></a>
 <a href="https://github.com/get-bb/marketplace"><img src="https://img.shields.io/badge/BB%20Community-marketplace-57606a?style=flat-square" alt="Listed in the BB Community marketplace"></a>
 </p>
@@ -34,7 +34,7 @@ bb plugin install git:https://github.com/vburojevic/bb-plugin-floating-terminal
 > Press <kbd>Ctrl</kbd> <kbd>&#96;</kbd> anywhere in bb to show or hide the window, or <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>&#96;</kbd> to open a shell in the worktree of the thread you are looking at.
 
 > [!NOTE]
-> Requires bb 0.49 or newer. No keys and no setup: the button appears in the sidebar footer next to Settings the moment the plugin lands.
+> Requires bb 0.51 or newer. No keys and no setup: the button appears in the sidebar footer next to Settings the moment the plugin lands.
 
 ## What it does
 
@@ -516,7 +516,10 @@ npx shadcn add @bb/table @bb/command
 React, `react-dom/client`, the radix portal primitives, `sonner`, `vaul`,
 `clsx`, `tailwind-merge`, `class-variance-authority`, and bb's built-in icon
 pack are provided by the bb app at runtime and never bundled; xterm and `cmdk`
-bundle from `node_modules`. Ship `dist/` so consumers never need npm.
+bundle from `node_modules`. bb's boot only loads the small `app.tsx` entry:
+the window's React UI is a `dist/chunks/` chunk fetched once bb's startup has
+settled, and xterm is a `dist/lazy/` chunk fetched on the first open. Ship
+`dist/` so consumers never need npm.
 
 </details>
 
